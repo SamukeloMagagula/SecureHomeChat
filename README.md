@@ -113,6 +113,10 @@ reconnects.
 - `/pair` — start a pairing; `/pair <code>` — complete one
 - `/verify <device_id>` — show the safety number for a contact and mark verified
 - `/rename <device_id> <new name>` — rename a contact locally
+- `/upgrade <device_id>` — move a legacy static-keyed contact onto the
+  Double Ratchet (see below). Freshly paired contacts upgrade
+  automatically on the first send; this command is for contacts
+  carried over from the pre-ratchet client.
 - `/help`, `/quit`
 
 Device ids are 16-hex-character fingerprints of the public key. You can
@@ -131,10 +135,6 @@ address any command by a unique prefix, so `/verify 1a2b` is usually enough.
 
 - **Device compromise.** Anyone with your laptop can read your messages and
   send as you.
-- **No forward secrecy.** The per-pair session key is derived
-  deterministically from the two identity keys. If an attacker ever
-  gets both private keys, every past message between those two devices
-  becomes decryptable. A Double Ratchet layer is a natural follow-up.
 - **No post-quantum protection.** X25519 and AES-256 are classical. For a
   home LAN threat model this is fine today; if you want to migrate later,
   identity.py is the single place to change.
@@ -148,13 +148,39 @@ address any command by a unique prefix, so `/verify 1a2b` is usually enough.
   once per session. Content-level duplicates are easy to spot; durable
   counters are on the roadmap.
 
+## Forward secrecy
+
+Messages between two devices are sealed with a Signal-style X3DH plus
+Double Ratchet session. The first time you message a newly paired
+contact, the client fetches their one-time + signed prekeys from the
+hub, runs X3DH, and sends the first message as a `prekey_message` that
+carries the handshake. Every message after that advances the ratchet,
+so stealing today's session state does not decrypt yesterday's
+messages, and a new DH ratchet step on each round-trip means stealing
+yesterday's state does not decrypt tomorrow's.
+
+Contacts carried over from the pre-ratchet client stay on the legacy
+static-keyed protocol (`protocol: "v1-static"` in `contacts.json`)
+until you run `/upgrade <device_id>`. That command does the X3DH, opens
+a ratchet session, and sends a short sealed hello so the other side
+switches over too. All sends after the upgrade use the ratchet.
+
+The hub only sees envelope metadata, as before. It can tell when a
+session is being established (`publish_prekeys`, `fetch_prekeys`,
+`prekey_message` events in the audit log), but cannot read anything.
+
 ## Files on disk
 
 Everything client-side lives under `~/.securechat/` (0700):
 
 - `identity.json` (0600) — your private key, public key, display name.
-- `contacts.json` (0600) — known peers and whether their safety number has
-  been verified.
+- `contacts.json` (0600) — known peers, verification flag, and which
+  protocol (`v1-static` or `v2-ratchet`) is used with each.
+- `prekeys.json` (0600) — your signed prekey + one-time prekey pool,
+  used to accept incoming ratchet sessions.
+- `sessions/<device_id>.json` (0600) — per-contact Double Ratchet
+  state. Written atomically; losing a session file just means the
+  next message from that contact needs a fresh `/upgrade`.
 - `config.json` — hub hostname and port.
 
 You can move the directory somewhere else by setting `SECURECHAT_HOME`.

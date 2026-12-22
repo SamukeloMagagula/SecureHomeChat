@@ -1015,12 +1015,17 @@ class SecureChatApp(App):
                 "until then."
             )
 
-        # Only remove the session file if rotation succeeded. Otherwise
-        # keep it — losing both the SPK and the session at once leaves
-        # no path back to a usable state with this contact if they
-        # re-pair before we've regenerated.
-        if rotated:
+        # `/forget` means forget — always remove the session file. Replay
+        # protection comes from the SPK rotation (or, on rotation failure,
+        # from `_prekey_secrets is None` making `_on_prekey_message` refuse
+        # new handshakes), not from clinging to the old session.
+        try:
             sessions.delete_session(contact.device_id, home=self.home)
+        except OSError as del_err:
+            self._log_system(
+                f"WARNING: could not delete session file for "
+                f"{contact.device_id}: {del_err}"
+            )
 
         if self.connection is not None and self._prekey_secrets is not None:
             asyncio.create_task(self._publish_our_prekeys())
