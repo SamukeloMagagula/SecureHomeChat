@@ -22,8 +22,34 @@ import secrets
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from .identity import _ensure_dir, _write_private_file, default_home
+from .identity import _ensure_dir, default_home
 from .ratchet import Prekeys, PrekeySecrets, RatchetState, generate_x25519
+
+
+def _atomic_write_private(path: Path, data: str) -> None:
+    """Write at 0600 via a sibling temp file + os.replace.
+
+    Unlike `identity._write_private_file`, this never leaves the target
+    missing — a crash mid-write leaves the previous good copy in place.
+    Session state is unrecoverable if lost, so sessions.py uses this.
+    """
+    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        payload = data.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, path)
 
 
 # --- paths ------------------------------------------------------------------
@@ -66,7 +92,7 @@ def save_session(
     _ensure_dir(base)
     _ensure_dir(sessions_dir(base))
     path = session_path(device_id, base)
-    _write_private_file(path, json.dumps(state.to_json(), indent=2))
+    _atomic_write_private(path, json.dumps(state.to_json(), indent=2))
     return path
 
 
@@ -127,7 +153,7 @@ def save_prekey_secrets(
             k: v.hex() for k, v in secrets_obj.one_time_prekey_privs.items()
         },
     }
-    _write_private_file(path, json.dumps(payload, indent=2))
+    _atomic_write_private(path, json.dumps(payload, indent=2))
     return path
 
 
