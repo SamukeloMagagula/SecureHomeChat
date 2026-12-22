@@ -115,12 +115,21 @@ def create_identity(display_name: str, home: Optional[Path] = None) -> StoredIde
 
 @dataclass
 class Contact:
-    """One paired peer. `verified` is set once the user confirms the safety number."""
+    """One paired peer. `verified` is set once the user confirms the safety number.
+
+    `protocol` carries which end-to-end scheme we use with this contact:
+      - "v1-static"  — original static-keyed AEAD, no forward secrecy.
+                        Default for legacy contacts persisted before the
+                        Double Ratchet rollout.
+      - "v2-ratchet" — Signal-style X3DH + Double Ratchet. The first
+                        send upgrades the session if no state exists yet.
+    """
 
     device_id: str
     display_name: str
     public_key_hex: str
     verified: bool = False
+    protocol: str = "v1-static"
 
     def to_dict(self) -> Dict[str, object]:
         return asdict(self)
@@ -132,6 +141,7 @@ class Contact:
             display_name=str(data["display_name"]),
             public_key_hex=str(data["public_key_hex"]),
             verified=bool(data.get("verified", False)),
+            protocol=str(data.get("protocol", "v1-static")),
         )
 
 

@@ -30,7 +30,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, ListItem, ListView, Label, Log
 
-from . import crypto, identity, protocol
+from . import crypto, identity, protocol, ratchet, sessions
 
 
 HELLO_CHALLENGE_TAG = b"securechat-hello-v1"
@@ -122,6 +122,15 @@ class SecureChatApp(App):
         self._pairing_pending: bool = False
         # Short per-contact seen-id window for replay detection.
         self._seen_ids: Dict[str, Deque[str]] = {}
+        # Double Ratchet state per contact, loaded lazily from
+        # `~/.securechat/sessions/`. Mirrors on-disk state 1:1.
+        self._ratchet_states: Dict[str, ratchet.RatchetState] = {}
+        # Local prekey secrets (identity priv + SPK + OPK pool). Populated
+        # in _connect_and_serve so the identity key is loaded before use.
+        self._prekey_secrets: Optional[ratchet.PrekeySecrets] = None
+        # Pending `fetch_prekeys` requests, keyed by target device_id;
+        # resolved when the hub's `prekey_bundle` reply comes back.
+        self._pending_prekey_fetch: Dict[str, asyncio.Future] = {}
 
     # --- layout -------------------------------------------------------------
 
@@ -210,7 +219,32 @@ class SecureChatApp(App):
             )
         )
 
+        # Make sure we have a prekey pool on disk and publish its public
+        # half to the hub, so peers can start X3DH sessions with us.
+        await self._publish_our_prekeys()
+
         self._reader_task = asyncio.create_task(self._read_loop())
+
+    async def _publish_our_prekeys(self) -> None:
+        if self.connection is None:
+            return
+        identity_priv = crypto.serialize_privkey(self.identity.private_key)
+        identity_pub = bytes.fromhex(self.stored.public_key_hex)
+        self._prekey_secrets, bundle = sessions.ensure_prekey_pool(
+            identity_priv, identity_pub, home=self.home
+        )
+        await self.connection.send(
+            protocol.Envelope(
+                type="publish_prekeys",
+                body={
+                    "signed_prekey_id": bundle.signed_prekey_id,
+                    "signed_prekey_pub": bundle.signed_prekey_pub.hex(),
+                    "one_time_prekeys": {
+                        k: v.hex() for k, v in bundle.one_time_prekeys.items()
+                    },
+                },
+            )
+        )
 
     async def _read_loop(self) -> None:
         conn = self.connection
@@ -248,11 +282,24 @@ class SecureChatApp(App):
             self._on_pair_ok(env.body)
         elif env.type == "relay":
             self._on_relay(env.body)
+        elif env.type == "prekey_message":
+            self._on_prekey_message(env.body)
+        elif env.type == "prekey_bundle":
+            self._on_prekey_bundle(env.body)
+        elif env.type == "publish_prekeys_ok":
+            # Informational; nothing to show in the UI.
+            pass
         elif env.type == "error":
             self._log_system(f"Hub error: {env.body.get('message')}")
             # A hub-reported error during pairing tears down the pending
             # state so a later unsolicited pair_ok still gets rejected.
             self._pairing_pending = False
+            # Fail any waiting prekey fetch so /upgrade doesn't hang
+            # forever when the hub bounces the request.
+            for fut in list(self._pending_prekey_fetch.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError(str(env.body.get("message"))))
+            self._pending_prekey_fetch.clear()
 
     # --- pairing ------------------------------------------------------------
 
@@ -311,6 +358,9 @@ class SecureChatApp(App):
             display_name=display_name,
             public_key_hex=public_key_hex,
             verified=False,
+            # Freshly paired contacts always use the ratchet; the first
+            # outbound message triggers X3DH to establish a session.
+            protocol="v2-ratchet",
         )
         self.contacts[device_id] = contact
         identity.save_contacts(self.contacts, self.home)
@@ -335,46 +385,291 @@ class SecureChatApp(App):
         if contact is None:
             self._log_system(f"Message from unknown device {from_id} — ignored.")
             return
+
+        aad = crypto.peer_aad(from_id, self.stored.device_id)
         try:
-            key = crypto.session_key(
-                self.identity.private_key,
-                bytes.fromhex(contact.public_key_hex),
-            )
-            # AAD binds the ciphertext to a specific sender -> recipient
-            # direction; a captured A->B frame cannot be replayed as B->A
-            # or routed to a different pair.
-            aad = crypto.peer_aad(from_id, self.stored.device_id)
-            plaintext = crypto.decrypt(key, bytes.fromhex(ciphertext_hex), aad)
-            payload = protocol.parse_peer_payload(plaintext)
+            if contact.protocol == "v2-ratchet":
+                state = self._load_ratchet(from_id)
+                if state is None:
+                    self._log_system(
+                        f"No ratchet session with {contact.display_name} yet — dropping relay."
+                    )
+                    return
+                raw = bytes.fromhex(ciphertext_hex)
+                header, blob = self._unpack_ratchet_blob(raw)
+                plaintext = ratchet.decrypt(state, header, blob, aad=aad)
+                self._save_ratchet(from_id, state)
+            else:
+                key = crypto.session_key(
+                    self.identity.private_key,
+                    bytes.fromhex(contact.public_key_hex),
+                )
+                plaintext = crypto.decrypt(key, bytes.fromhex(ciphertext_hex), aad)
         except Exception as err:
             self._log_system(f"Could not decrypt message from {from_id}: {err}")
             return
 
-        if payload.get("type") != protocol.MSG_TYPE_TEXT:
+        self._deliver_decrypted(contact, plaintext)
+
+    # --- ratchet framing on the wire ---------------------------------------
+    #
+    # We reuse the hub's `relay` and `prekey_message` envelope types and
+    # stuff everything the peer needs into the ciphertext field: a
+    # 2-byte big-endian header length, then `ratchet.Header.encode()`,
+    # then the nonce+GCM blob that `ratchet.encrypt` returns. The hub
+    # never parses either half, so this is just a client<->client
+    # framing convention.
+
+    @staticmethod
+    def _pack_ratchet_blob(header: ratchet.Header, blob: bytes) -> bytes:
+        hdr = header.encode()
+        if len(hdr) > 0xFFFF:
+            raise ValueError("ratchet header too large")
+        return len(hdr).to_bytes(2, "big") + hdr + blob
+
+    @staticmethod
+    def _unpack_ratchet_blob(raw: bytes) -> "tuple[ratchet.Header, bytes]":
+        if len(raw) < 2:
+            raise ValueError("ratchet frame too short")
+        hlen = int.from_bytes(raw[:2], "big")
+        if 2 + hlen > len(raw):
+            raise ValueError("ratchet header truncated")
+        header = ratchet.Header.decode(raw[2:2 + hlen])
+        return header, raw[2 + hlen:]
+
+    def _load_ratchet(self, device_id: str) -> Optional[ratchet.RatchetState]:
+        state = self._ratchet_states.get(device_id)
+        if state is not None:
+            return state
+        try:
+            state = sessions.load_session(device_id, home=self.home)
+        except Exception as err:
+            self._log_system(f"Could not load ratchet state for {device_id}: {err}")
+            return None
+        if state is not None:
+            self._ratchet_states[device_id] = state
+        return state
+
+    def _save_ratchet(self, device_id: str, state: ratchet.RatchetState) -> None:
+        self._ratchet_states[device_id] = state
+        try:
+            sessions.save_session(device_id, state, home=self.home)
+        except Exception as err:
+            # A failed save does not stop the message — the in-memory
+            # state is still usable — but the user needs to know about
+            # it because on next start they will lose the session.
+            self._log_system(f"Could not persist ratchet state: {err}")
+
+    async def _fetch_prekey_bundle(self, target_device_id: str) -> Dict:
+        """Ask the hub for a peer's prekey bundle and await the reply."""
+        if self.connection is None:
+            raise RuntimeError("not connected to the hub")
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        # Overwriting a pending future for the same target is fine: a
+        # second /upgrade or first-send just supersedes the first.
+        old = self._pending_prekey_fetch.get(target_device_id)
+        if old is not None and not old.done():
+            old.cancel()
+        self._pending_prekey_fetch[target_device_id] = fut
+        await self.connection.send(
+            protocol.Envelope(
+                type="fetch_prekeys", body={"device_id": target_device_id}
+            )
+        )
+        try:
+            return await asyncio.wait_for(fut, timeout=15.0)
+        finally:
+            # Clear only if the dict still holds our future — a later
+            # fetch may have replaced it.
+            if self._pending_prekey_fetch.get(target_device_id) is fut:
+                del self._pending_prekey_fetch[target_device_id]
+
+    def _on_prekey_bundle(self, body: Dict) -> None:
+        target = str(body.get("device_id") or "")
+        fut = self._pending_prekey_fetch.get(target)
+        if fut is None or fut.done():
+            # No one waiting — ignore an unsolicited bundle.
+            return
+        if not body.get("found", False):
+            fut.set_exception(RuntimeError("peer has not published prekeys"))
+            return
+        fut.set_result(body)
+
+    async def _initiate_ratchet_session(
+        self, contact: identity.Contact
+    ) -> "tuple[Optional[ratchet.RatchetState], Optional[Dict]]":
+        """Run X3DH against a peer's bundle and open a ratchet session.
+
+        Returns `(state, x3dh_header)` where `x3dh_header` must be
+        attached to the next outbound message so the responder can
+        derive the same shared secret. On failure both are None (and
+        the reason is already logged).
+        """
+        try:
+            body = await self._fetch_prekey_bundle(contact.device_id)
+        except Exception as err:
+            self._log_system(f"Could not fetch prekeys for {contact.display_name}: {err}")
+            return None, None
+
+        # The hub-served identity key must match our pinned contact key.
+        # Otherwise the hub is trying to swap in a different identity.
+        hub_identity = body.get("identity_pub")
+        if hub_identity is not None and str(hub_identity).lower() != contact.public_key_hex.lower():
+            self._log_system(
+                f"Hub offered a different identity key for {contact.display_name} — refusing. "
+                "This could be a MITM; verify out of band."
+            )
+            return None, None
+
+        try:
+            spk_id = str(body["signed_prekey_id"])
+            spk_pub = bytes.fromhex(str(body["signed_prekey_pub"]))
+            opk_id = body.get("opk_id")
+            opk_pub_hex = body.get("opk_pub")
+            opk_pub = bytes.fromhex(str(opk_pub_hex)) if opk_pub_hex else None
+        except (KeyError, ValueError) as err:
+            self._log_system(f"Bad prekey bundle for {contact.display_name}: {err}")
+            return None, None
+
+        responder_bundle = ratchet.Prekeys(
+            identity_pub=bytes.fromhex(contact.public_key_hex),
+            signed_prekey_id=spk_id,
+            signed_prekey_pub=spk_pub,
+            one_time_prekeys={opk_id: opk_pub} if opk_id and opk_pub else {},
+        )
+        my_priv = crypto.serialize_privkey(self.identity.private_key)
+        my_pub = bytes.fromhex(self.stored.public_key_hex)
+        shared, x3dh_header = ratchet.x3dh_initiate(
+            my_priv,
+            my_pub,
+            responder_bundle,
+            opk_id=opk_id if opk_id and opk_pub else None,
+            opk_pub=opk_pub,
+        )
+        state = ratchet.init_as_initiator(shared, spk_pub)
+        self._save_ratchet(contact.device_id, state)
+        return state, x3dh_header
+
+    async def _send_ratchet(
+        self,
+        contact: identity.Contact,
+        state: ratchet.RatchetState,
+        text: str,
+        x3dh_header: Optional[Dict] = None,
+    ) -> None:
+        payload = protocol.build_peer_payload(
+            protocol.MSG_TYPE_TEXT,
+            {"id": uuid.uuid4().hex, "text": text, "sent_at": time.time()},
+        )
+        aad = crypto.peer_aad(self.stored.device_id, contact.device_id)
+        header, blob = ratchet.encrypt(state, payload, aad=aad, x3dh_header=x3dh_header)
+        self._save_ratchet(contact.device_id, state)
+        wire = self._pack_ratchet_blob(header, blob)
+        env_type = "prekey_message" if x3dh_header is not None else "relay"
+        assert self.connection is not None
+        await self.connection.send(
+            protocol.Envelope(
+                type=env_type,
+                body={"to": contact.device_id, "ciphertext": wire.hex()},
+            )
+        )
+
+    def _on_prekey_message(self, body: Dict) -> None:
+        """Responder side of X3DH: accept the handshake and decrypt."""
+        from_id = str(body.get("from") or "")
+        ciphertext_hex = str(body.get("ciphertext") or "")
+        contact = self.contacts.get(from_id)
+        if contact is None:
+            self._log_system(
+                f"prekey_message from unknown device {from_id} — ignored."
+            )
+            return
+        if self._prekey_secrets is None:
+            self._log_system("No prekey secrets loaded; cannot accept session.")
             return
 
+        try:
+            raw = bytes.fromhex(ciphertext_hex)
+            header, blob = self._unpack_ratchet_blob(raw)
+        except ValueError as err:
+            self._log_system(f"Malformed prekey_message from {from_id}: {err}")
+            return
+        if header.x3dh is None:
+            self._log_system(f"prekey_message from {from_id} missing X3DH header; dropped.")
+            return
+
+        # Build a view of our secrets for x3dh_accept and only consume
+        # the OPK after the shared secret derives cleanly.
+        try:
+            shared = ratchet.x3dh_accept(
+                self._prekey_secrets,
+                header.x3dh,
+                expected_initiator_identity_pub=bytes.fromhex(contact.public_key_hex),
+            )
+        except ValueError as err:
+            self._log_system(f"Rejected prekey_message from {contact.display_name}: {err}")
+            return
+
+        # Remove the OPK from disk now that we've committed to using it.
+        opk_id = header.x3dh.get("opk") if isinstance(header.x3dh, dict) else None
+        if opk_id is not None:
+            sessions.consume_opk(str(opk_id), home=self.home)
+            # Refresh the in-memory copy so future accepts see the pop.
+            self._prekey_secrets = sessions.load_prekey_secrets(home=self.home)
+
+        # The responder's initial DH key pair is our signed prekey. We
+        # have the private half; derive the public so `init_as_responder`
+        # has both.
+        if self._prekey_secrets is None:
+            return
+        spk_priv = self._prekey_secrets.signed_prekey_priv
+        spk_pub = sessions._derive_pub(spk_priv)
+        state = ratchet.init_as_responder(shared, spk_priv, spk_pub)
+
+        # Decrypt the initiator's first message.
+        aad = crypto.peer_aad(from_id, self.stored.device_id)
+        try:
+            plaintext = ratchet.decrypt(state, header, blob, aad=aad)
+        except Exception as err:
+            self._log_system(f"Could not decrypt first ratchet message from {contact.display_name}: {err}")
+            return
+
+        self._save_ratchet(from_id, state)
+        # Promote the contact to v2 so subsequent sends use the ratchet.
+        if contact.protocol != "v2-ratchet":
+            contact.protocol = "v2-ratchet"
+            self.contacts[from_id] = contact
+            identity.save_contacts(self.contacts, self.home)
+            self._refresh_contacts()
+
+        # Top up the OPK pool and republish so peers can keep starting
+        # sessions with us. Done eagerly after accepting one.
+        asyncio.create_task(self._publish_our_prekeys())
+
+        self._deliver_decrypted(contact, plaintext)
+
+    def _deliver_decrypted(self, contact: identity.Contact, plaintext: bytes) -> None:
+        """Shared post-decrypt logic for both v1 and v2 paths."""
+        try:
+            payload = protocol.parse_peer_payload(plaintext)
+        except Exception as err:
+            self._log_system(f"Message from {contact.display_name} had a bad payload; dropped. ({err})")
+            return
+        if payload.get("type") != protocol.MSG_TYPE_TEXT:
+            return
         msg_body = payload.get("body")
         if not isinstance(msg_body, dict):
             self._log_system(f"Message from {contact.display_name} had a bad body; dropped.")
             return
         msg_id = str(msg_body.get("id") or "")
         if not msg_id:
-            # Reject unauthenticated id-less messages — they'd let a hub replay
-            # the same ciphertext forever.
             self._log_system(f"Message from {contact.display_name} missing id; dropped.")
             return
-
-        # Replay window per contact. GCM already guarantees integrity of the
-        # payload, but a hub can still replay the same valid ciphertext: this
-        # catches that.
-        seen = self._seen_ids.setdefault(from_id, deque(maxlen=REPLAY_WINDOW))
+        seen = self._seen_ids.setdefault(contact.device_id, deque(maxlen=REPLAY_WINDOW))
         if msg_id in seen:
             return
         seen.append(msg_id)
-
-        # sent_at comes from the sender's own clock, inside the encrypted
-        # payload, not from the hub envelope. Reject non-finite values so a
-        # hostile sender can't inject NaN/inf and poison the UI.
         raw_sent_at = msg_body.get("sent_at")
         try:
             inner_sent_at = float(raw_sent_at) if raw_sent_at is not None else time.time()
@@ -384,13 +679,13 @@ class SecureChatApp(App):
             inner_sent_at = time.time()
         text = _sanitize_text(str(msg_body.get("text") or ""), max_len=4096)
         msg = Message(
-            sender_device_id=from_id,
+            sender_device_id=contact.device_id,
             direction="in",
             text=text,
             sent_at=inner_sent_at,
         )
-        self.messages.setdefault(from_id, []).append(msg)
-        if self.active_contact == from_id:
+        self.messages.setdefault(contact.device_id, []).append(msg)
+        if self.active_contact == contact.device_id:
             self._log_message(contact.display_name, text, direction="in")
         else:
             self._log_system(f"New message from {contact.display_name}")
@@ -411,22 +706,36 @@ class SecureChatApp(App):
             if not text.startswith("!"):
                 return
             text = text[1:]
-        key = crypto.session_key(
-            self.identity.private_key,
-            bytes.fromhex(contact.public_key_hex),
-        )
-        payload = protocol.build_peer_payload(
-            protocol.MSG_TYPE_TEXT,
-            {"id": uuid.uuid4().hex, "text": text, "sent_at": time.time()},
-        )
-        aad = crypto.peer_aad(self.stored.device_id, contact.device_id)
-        ciphertext = crypto.encrypt(key, payload, aad)
-        await self.connection.send(
-            protocol.Envelope(
-                type="relay",
-                body={"to": contact.device_id, "ciphertext": ciphertext.hex()},
+
+        if contact.protocol == "v2-ratchet":
+            state = self._load_ratchet(contact.device_id)
+            x3dh_header: Optional[Dict] = None
+            if state is None:
+                # Freshly upgraded or freshly paired contact — start the
+                # session by fetching their prekeys and sending a
+                # prekey_message that carries the X3DH handshake.
+                state, x3dh_header = await self._initiate_ratchet_session(contact)
+                if state is None:
+                    return
+            await self._send_ratchet(contact, state, text, x3dh_header=x3dh_header)
+        else:
+            key = crypto.session_key(
+                self.identity.private_key,
+                bytes.fromhex(contact.public_key_hex),
             )
-        )
+            payload = protocol.build_peer_payload(
+                protocol.MSG_TYPE_TEXT,
+                {"id": uuid.uuid4().hex, "text": text, "sent_at": time.time()},
+            )
+            aad = crypto.peer_aad(self.stored.device_id, contact.device_id)
+            ciphertext = crypto.encrypt(key, payload, aad)
+            await self.connection.send(
+                protocol.Envelope(
+                    type="relay",
+                    body={"to": contact.device_id, "ciphertext": ciphertext.hex()},
+                )
+            )
+
         self.messages.setdefault(contact.device_id, []).append(
             Message(
                 sender_device_id=self.stored.device_id,
@@ -523,7 +832,7 @@ class SecureChatApp(App):
             self._log_system(
                 "Commands: /pair [code], /verify <device_id> [confirm], "
                 "/unverify <device_id>, /forget <device_id>, "
-                "/rename <device_id> <name>, /quit"
+                "/rename <device_id> <name>, /upgrade <device_id>, /quit"
             )
         elif cmd == "pair":
             if len(args) != 1:
@@ -559,6 +868,11 @@ class SecureChatApp(App):
                 self._log_system("Usage: /rename <device_id> <new name>")
                 return
             await self._rename(args[0], " ".join(args[1:]))
+        elif cmd == "upgrade":
+            if len(args) != 1:
+                self._log_system("Usage: /upgrade <device_id>")
+                return
+            await self._upgrade(args[0])
         elif cmd == "quit":
             self.exit()
         else:
@@ -623,11 +937,39 @@ class SecureChatApp(App):
         del self.contacts[contact.device_id]
         self.messages.pop(contact.device_id, None)
         self._seen_ids.pop(contact.device_id, None)
+        self._ratchet_states.pop(contact.device_id, None)
+        sessions.delete_session(contact.device_id, home=self.home)
         if self.active_contact == contact.device_id:
             self.active_contact = None
         identity.save_contacts(self.contacts, self.home)
         self._refresh_contacts()
         self._log_system(f"Forgot {contact.display_name} ({contact.device_id}).")
+
+    async def _upgrade(self, device_id: str) -> None:
+        """Move an existing static-keyed contact onto the Double Ratchet.
+
+        Fetches their prekey bundle and sends a prekey_message sealing
+        a short notice. Subsequent sends use the fresh ratchet session.
+        """
+        contact = self._resolve_contact(device_id)
+        if contact is None:
+            self._log_system(f"No contact matches {device_id}.")
+            return
+        if contact.protocol == "v2-ratchet" and self._load_ratchet(contact.device_id) is not None:
+            self._log_system(f"{contact.display_name} is already on the ratchet.")
+            return
+        state, x3dh_header = await self._initiate_ratchet_session(contact)
+        if state is None or x3dh_header is None:
+            return
+        # Drop a short, sealed hello so the peer learns we upgraded.
+        await self._send_ratchet(
+            contact, state, "[session upgraded to v2-ratchet]", x3dh_header=x3dh_header
+        )
+        contact.protocol = "v2-ratchet"
+        self.contacts[contact.device_id] = contact
+        identity.save_contacts(self.contacts, self.home)
+        self._refresh_contacts()
+        self._log_system(f"Upgraded session with {contact.display_name} to v2-ratchet.")
 
     async def _rename(self, device_id: str, new_name: str) -> None:
         contact = self._resolve_contact(device_id)
