@@ -1,0 +1,379 @@
+"""The relay server. Runs on the always-on Pi.
+
+The hub knows every connected device by its public identity key and
+relays opaque ciphertexts between them. It does not hold or see session
+keys and cannot read messages — only sender, recipient, time and size
+are visible to a hub operator.
+
+Messages for an offline recipient are queued in memory and delivered on
+reconnect. The queue is not persisted on purpose: a persistent store of
+ciphertexts would be a long-lived target with no corresponding benefit,
+and household messages that didn't arrive within a reboot window are not
+usually worth catching up on.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from . import crypto
+from .protocol import (
+    Envelope,
+    read_envelope,
+    send_envelope,
+)
+
+
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 55555
+PAIR_CODE_TTL_SECONDS = 300  # 5 minutes
+MAX_QUEUED_PER_DEVICE = 200
+MAX_PAIR_CODES = 1000  # Bound on concurrent pending pair codes.
+
+
+logger = logging.getLogger("securechat.hub")
+
+
+# --- in-memory state --------------------------------------------------------
+
+
+@dataclass
+class ConnectedClient:
+    device_id: str
+    public_key_hex: str
+    display_name: str
+    writer: asyncio.StreamWriter
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def send(self, env: Envelope) -> None:
+        # Serialised because two concurrent writes to the same StreamWriter
+        # can interleave inside one frame.
+        async with self.send_lock:
+            await send_envelope(self.writer, env)
+
+
+@dataclass
+class PendingPairing:
+    """Half of a pairing handshake, waiting for the other half."""
+
+    initiator_device_id: str
+    public_key_hex: str
+    display_name: str
+    created_at: float
+
+
+@dataclass
+class QueuedMessage:
+    envelope: Envelope
+    queued_at: float
+
+
+class HubState:
+    """Everything the hub needs to route a message or close cleanly."""
+
+    def __init__(self) -> None:
+        self.clients: Dict[str, ConnectedClient] = {}
+        self.pending_pairings: Dict[str, PendingPairing] = {}
+        # Keyed by recipient device_id; holds relay envelopes waiting for
+        # that device to reconnect.
+        self.offline_queue: Dict[str, List[QueuedMessage]] = {}
+
+    def roster(self) -> List[Dict[str, str]]:
+        return [
+            {
+                "device_id": c.device_id,
+                "display_name": c.display_name,
+                "public_key_hex": c.public_key_hex,
+            }
+            for c in self.clients.values()
+        ]
+
+    def gc_pairings(self, now: float) -> None:
+        # Pair codes stop being useful after a short window; drop expired ones
+        # so a long-running hub's memory doesn't creep up.
+        stale = [
+            code
+            for code, p in self.pending_pairings.items()
+            if now - p.created_at > PAIR_CODE_TTL_SECONDS
+        ]
+        for code in stale:
+            del self.pending_pairings[code]
+
+
+# --- envelope handlers ------------------------------------------------------
+
+
+async def _send_error(client: ConnectedClient, message: str, code: str = "error") -> None:
+    await client.send(Envelope(type="error", body={"code": code, "message": message}))
+
+
+async def _broadcast_roster(state: HubState) -> None:
+    env = Envelope(type="roster", body={"devices": state.roster()})
+    for peer in list(state.clients.values()):
+        try:
+            await peer.send(env)
+        except Exception as err:
+            logger.warning("roster push to %s failed: %s", peer.device_id, err)
+
+
+async def _handle_hello(
+    state: HubState,
+    writer: asyncio.StreamWriter,
+    body: Dict[str, object],
+) -> Optional[ConnectedClient]:
+    try:
+        public_key_hex = str(body["public_key_hex"])
+        display_name = str(body.get("display_name") or "Unknown")
+    except KeyError:
+        writer.close()
+        return None
+
+    try:
+        pubkey = bytes.fromhex(public_key_hex)
+        if len(pubkey) != crypto.PUBKEY_LEN:
+            raise ValueError("wrong length")
+        # Actually load it so the client cannot register a junk pubkey that
+        # someone else would then fail to encrypt against.
+        crypto.load_pubkey(pubkey)
+    except ValueError:
+        writer.close()
+        return None
+
+    device_id = crypto.device_id_from_pubkey(pubkey)
+
+    # One connection per device. A reconnect displaces the previous socket,
+    # which prevents a stuck ghost client from blocking the real one from
+    # ever reaching the hub again.
+    existing = state.clients.pop(device_id, None)
+    if existing is not None:
+        try:
+            existing.writer.close()
+        except Exception:
+            pass
+
+    client = ConnectedClient(
+        device_id=device_id,
+        public_key_hex=public_key_hex,
+        display_name=display_name,
+        writer=writer,
+    )
+    state.clients[device_id] = client
+
+    await client.send(
+        Envelope(
+            type="hello_ok",
+            body={"device_id": device_id, "devices": state.roster()},
+        )
+    )
+
+    # Drain anything queued for them.
+    queued = state.offline_queue.pop(device_id, [])
+    for msg in queued:
+        try:
+            await client.send(msg.envelope)
+        except Exception as err:
+            logger.warning("replay to %s failed: %s", device_id, err)
+            break
+
+    await _broadcast_roster(state)
+    logger.info("device connected: %s (%s)", display_name, device_id)
+    return client
+
+
+async def _handle_pair_request(
+    state: HubState, client: ConnectedClient, body: Dict[str, object]
+) -> None:
+    code = str(body.get("code") or "").strip().lower()
+    if not code:
+        await _send_error(client, "pair code is required", "bad_pair_code")
+        return
+
+    state.gc_pairings(time.time())
+
+    existing = state.pending_pairings.get(code)
+    if existing is None:
+        if len(state.pending_pairings) >= MAX_PAIR_CODES:
+            await _send_error(client, "too many pending pairings — try later", "pair_full")
+            return
+        state.pending_pairings[code] = PendingPairing(
+            initiator_device_id=client.device_id,
+            public_key_hex=client.public_key_hex,
+            display_name=client.display_name,
+            created_at=time.time(),
+        )
+        await client.send(
+            Envelope(
+                type="pair_waiting",
+                body={"code": code, "ttl_seconds": PAIR_CODE_TTL_SECONDS},
+            )
+        )
+        return
+
+    if existing.initiator_device_id == client.device_id:
+        await _send_error(client, "cannot pair with yourself", "self_pair")
+        return
+
+    # Both halves present. Tell each side about the other and drop the code.
+    del state.pending_pairings[code]
+
+    initiator = state.clients.get(existing.initiator_device_id)
+    if initiator is None:
+        # Initiator vanished between offering and accepting.
+        await _send_error(client, "the other device went away", "pair_gone")
+        return
+
+    for a, b in ((initiator, client), (client, initiator)):
+        await a.send(
+            Envelope(
+                type="pair_ok",
+                body={
+                    "device_id": b.device_id,
+                    "display_name": b.display_name,
+                    "public_key_hex": b.public_key_hex,
+                },
+            )
+        )
+    logger.info(
+        "paired %s <-> %s via code %s",
+        initiator.device_id,
+        client.device_id,
+        code,
+    )
+
+
+async def _handle_relay(
+    state: HubState, client: ConnectedClient, body: Dict[str, object]
+) -> None:
+    to = str(body.get("to") or "")
+    ciphertext_hex = str(body.get("ciphertext") or "")
+    if not to or not ciphertext_hex:
+        await _send_error(client, "relay needs to+ciphertext", "bad_relay")
+        return
+
+    env = Envelope(
+        type="relay",
+        body={
+            "from": client.device_id,
+            "from_name": client.display_name,
+            "ciphertext": ciphertext_hex,
+            "sent_at": time.time(),
+        },
+    )
+
+    recipient = state.clients.get(to)
+    if recipient is not None:
+        try:
+            await recipient.send(env)
+            return
+        except Exception as err:
+            logger.warning("relay to %s failed, queueing: %s", to, err)
+
+    # Offline or write failed: queue, bounded.
+    queue = state.offline_queue.setdefault(to, [])
+    if len(queue) >= MAX_QUEUED_PER_DEVICE:
+        # Drop the oldest so a flood doesn't push out room for new.
+        queue.pop(0)
+    queue.append(QueuedMessage(envelope=env, queued_at=time.time()))
+
+
+# --- connection lifecycle ---------------------------------------------------
+
+
+async def _serve_one(
+    state: HubState,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+) -> None:
+    peer = writer.get_extra_info("peername")
+    logger.debug("new connection from %s", peer)
+
+    try:
+        first = await read_envelope(reader)
+    except Exception as err:
+        logger.debug("handshake read from %s failed: %s", peer, err)
+        writer.close()
+        return
+
+    if first.type != "hello":
+        writer.close()
+        return
+
+    client = await _handle_hello(state, writer, first.body)
+    if client is None:
+        return
+
+    try:
+        while True:
+            env = await read_envelope(reader)
+            if env.type == "pair_request":
+                await _handle_pair_request(state, client, env.body)
+            elif env.type == "relay":
+                await _handle_relay(state, client, env.body)
+            elif env.type == "ping":
+                await client.send(Envelope(type="pong", body={}))
+            else:
+                await _send_error(client, f"unknown message type: {env.type}", "bad_type")
+    except asyncio.IncompleteReadError:
+        logger.info("device disconnected: %s", client.device_id)
+    except Exception as err:
+        logger.warning("session with %s ended: %s", client.device_id, err)
+    finally:
+        # Only forget this client if it is still the current one — a
+        # reconnect may have displaced it already.
+        if state.clients.get(client.device_id) is client:
+            del state.clients[client.device_id]
+            await _broadcast_roster(state)
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+# --- entrypoint -------------------------------------------------------------
+
+
+async def run_hub(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+    state = HubState()
+    server = await asyncio.start_server(
+        lambda r, w: _serve_one(state, r, w),
+        host=host,
+        port=port,
+    )
+    sockets = server.sockets or []
+    bound = ", ".join(str(s.getsockname()) for s in sockets)
+    logger.info("SecureHomeChat hub listening on %s", bound)
+
+    async with server:
+        try:
+            await server.serve_forever()
+        except asyncio.CancelledError:
+            logger.info("hub shutting down")
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="SecureHomeChat relay hub")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="interface to bind (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="port to bind")
+    parser.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    try:
+        asyncio.run(run_hub(host=args.host, port=args.port))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

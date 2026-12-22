@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "securechat"
+version = "0.2.0"
+description = "End-to-end encrypted chat for your home network, hosted on a Raspberry Pi"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Samukelo Magagula" }]
+keywords = ["chat", "encryption", "raspberry-pi", "home-lab", "e2ee"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Communications :: Chat",
+    "Topic :: Security :: Cryptography",
+]
+dependencies = [
+    "cryptography>=41",
+    "textual>=0.70",
+]
+
+[project.scripts]
+securechat = "securechat.tui:main"
+securechat-hub = "securechat.hub:main"
+
+[project.urls]
+Homepage = "https://github.com/SamukeloMagagula/SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices"
+Source = "https://github.com/SamukeloMagagula/SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices"
+
+[tool.setuptools.packages.find]
+include = ["securechat*"]

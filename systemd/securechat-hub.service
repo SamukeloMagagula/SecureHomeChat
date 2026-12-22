@@ -1,0 +1,31 @@
+[Unit]
+Description=SecureHomeChat relay hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Change User/Group if you run the hub as a dedicated account.
+User=pi
+Group=pi
+
+# Install the package first with `pip install --user .` as the same user.
+# Entry point comes from pyproject.toml and ends up on the user PATH.
+ExecStart=%h/.local/bin/securechat-hub --host 0.0.0.0 --port 55555
+
+# Hardening — the hub needs only its listening socket and its own logs.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadOnlyPaths=/
+# Allow the hub to write to its user state dir if ever needed. Not used
+# today — the hub is stateless — but harmless to leave open.
+ReadWritePaths=%h/.local/share/securechat
+
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

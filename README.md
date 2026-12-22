@@ -1,39 +1,173 @@
-# SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices
-End-to-end encrypted chat between two Raspberry Pi devices (or Pi + laptop) using Python sockets, X25519 key exchange, and AES-GCM. Demonstrates secure communication on resource-constrained hardware.
+# SecureHomeChat
 
-[![Python](https://img.shields.io/badge/Python-3.8%2B-blue)](https://www.python.org/)
+Private end-to-end encrypted chat for your household, hosted on a Raspberry Pi
+you already own. A small hub runs on the Pi and relays encrypted messages
+between family members' laptops and desktops on the LAN. The hub cannot read
+your messages — it only sees who talked to whom and when.
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-## Overview
-This project implements a simple, secure, real-time text chat application that runs on Raspberry Pi (or any Python-capable machine). It uses:
-- **X25519** (Curve25519) for secure key exchange
-- **AES-GCM** for authenticated encryption of messages
-- Python `cryptography` library + standard sockets
+---
 
-Messages are encrypted end-to-end — network sniffers see only ciphertext.
+## What you get
 
-Perfect for honours-level demonstration of cryptography on resource-constrained hardware.
+- A terminal chat app with a proper two-pane TUI (contacts on the left,
+  conversation on the right).
+- A small always-on relay that lives on the Pi. No cloud, no third-party
+  servers, nothing leaves your network.
+- Each device gets its own long-term identity key, generated the first time
+  you run the client and stored at `~/.securechat/identity.json` (mode 0600).
+- Pairing shows a 60-digit **safety number** on both devices. Compare it out
+  of band (in person, over a phone call) and confirm — that's what protects
+  you against a man-in-the-middle, including a malicious hub.
+- Messages between paired devices are encrypted with AES-256-GCM, keyed by
+  an X25519 Diffie–Hellman between your long-term identity keys.
+- The hub is a stateless relay. It queues messages for offline devices in
+  memory only; a restart clears the queue, so there is no long-lived ciphertext
+  store to compromise.
 
-## Features
-- Hybrid cryptography (asymmetric key exchange + symmetric bulk encryption)
-- Console-based (easy over SSH)
-- Local network only (Wi-Fi/Ethernet)
-- Performance-friendly on Pi 3/4/5
+## What this replaces
 
-## Requirements
-- Python 3.8+
-- `pip install cryptography`
+The original repository was a two-file demo written for an honours research
+project: X25519 + AES-GCM over raw sockets, one client only, hard-coded IP,
+no authentication of the peer. This version keeps the same cryptography
+family but adds the plumbing you need to actually use it with your household:
+multi-client hub, proper framing, persistent identities, pairing,
+safety-number verification, contacts, and a TUI.
 
-## Quick Start
-1. Clone repo: `git clone https://github.com/yourusername/pi-secure-chat.git`
-2. On Pi #1 (server): `python server.py`
-3. On Pi #2 / laptop (client): edit `SERVER_IP` in `client.py` then `python client.py`
-4. Type messages — enjoy secure chat!
+## Installation
 
-See `server.py` and `client.py` for full code.
+### On the Raspberry Pi (the hub)
 
-## Project Context
-Part of an honours research project evaluating cryptographic algorithm performance (AES, ECC, RSA) on Raspberry Pi using Python. This application serves as the practical demo.
+The Pi is where the always-on service lives. Any Pi running a recent
+Raspberry Pi OS works; a Pi Zero 2 W is more than enough for a family.
+
+```bash
+git clone https://github.com/SamukeloMagagula/SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices.git
+cd SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices
+chmod +x install-hub.sh
+./install-hub.sh
+```
+
+The installer creates a venv under `~/.local/share/securechat/venv`, installs
+the package into it, drops a systemd user unit at
+`~/.config/systemd/user/securechat-hub.service`, and starts it. The hub
+listens on `0.0.0.0:55555`.
+
+If you want the hub to keep running after you log out of the Pi:
+
+```bash
+sudo loginctl enable-linger $USER
+```
+
+### On every other device (laptops, other Pis, etc.)
+
+```bash
+git clone https://github.com/SamukeloMagagula/SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices.git
+cd SecureChat-Pi-Hybrid-Cryptography-on-Resource-Constrained-Devices
+python3 -m venv .venv
+source .venv/bin/activate
+pip install .
+```
+
+The Windows and macOS instructions are the same — the TUI runs anywhere
+Python and the `cryptography` library do.
+
+## Daily use
+
+Start the TUI:
+
+```bash
+securechat
+```
+
+First launch asks for a display name and generates your identity key. It
+then tries to connect to `pi.local:55555`. If your Pi has a different name
+or IP, override once and it is remembered:
+
+```bash
+securechat --hub 192.168.1.42
+```
+
+### Pairing two devices
+
+1. On device **A**, type `/pair`. It prints a pair code like `cedar-poppy-7412`.
+2. On device **B**, type `/pair cedar-poppy-7412`.
+3. Both devices then show the same 60-digit safety number.
+4. Read the number out loud (in person, by phone, however you like) and
+   compare. If they match, run `/verify <device_id>` on both sides. If they
+   don't, abort — someone is on the wire.
+
+Pair codes expire after 5 minutes and are only a rendezvous handle; the
+safety-number comparison is what actually authenticates the peer.
+
+### Sending messages
+
+Click a contact in the left pane (or arrow-key to it) and start typing.
+Messages are queued if the other device is offline and replayed when it
+reconnects.
+
+### Commands
+
+- `/pair` — start a pairing; `/pair <code>` — complete one
+- `/verify <device_id>` — show the safety number for a contact and mark verified
+- `/rename <device_id> <new name>` — rename a contact locally
+- `/help`, `/quit`
+
+Device ids are 16-hex-character fingerprints of the public key. You can
+address any command by a unique prefix, so `/verify 1a2b` is usually enough.
+
+## Threat model
+
+**What SecureHomeChat protects against:**
+
+- Anyone sniffing your Wi-Fi (coffee-shop guest, neighbour, ISP router) sees
+  only ciphertext.
+- A compromised hub cannot read messages — it only sees envelopes.
+- Impersonation of a verified contact needs their private identity key.
+
+**What it does not protect against, in v1:**
+
+- **Device compromise.** Anyone with your laptop can read your messages and
+  send as you.
+- **No forward secrecy.** The per-pair session key is derived
+  deterministically from the two identity keys. If an attacker ever
+  gets both private keys, every past message between those two devices
+  becomes decryptable. A Double Ratchet layer is a natural follow-up.
+- **No post-quantum protection.** X25519 and AES-256 are classical. For a
+  home LAN threat model this is fine today; if you want to migrate later,
+  identity.py is the single place to change.
+- **Hub metadata.** The hub sees who talked to whom and when.
+
+## Files on disk
+
+Everything client-side lives under `~/.securechat/` (0700):
+
+- `identity.json` (0600) — your private key, public key, display name.
+- `contacts.json` (0600) — known peers and whether their safety number has
+  been verified.
+- `config.json` — hub hostname and port.
+
+You can move the directory somewhere else by setting `SECURECHAT_HOME`.
+
+## Development
+
+```bash
+pip install -e .
+securechat-hub -v          # start the hub with debug logging
+securechat --hub 127.0.0.1 # client in another terminal
+```
+
+The three layers are:
+
+- `securechat/crypto.py` — X25519 identities, session key derivation, AES-GCM,
+  safety number.
+- `securechat/protocol.py` — length-prefixed JSON framing; hub envelopes;
+  peer-payload format.
+- `securechat/hub.py` — asyncio relay server. Hub never has session keys.
+- `securechat/tui.py` — Textual UI; pairing, contacts, the chat loop.
 
 ## License
-MIT License
+
+MIT.
