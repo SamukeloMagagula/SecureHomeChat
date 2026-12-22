@@ -226,7 +226,13 @@ class AuditLogger:
                 self._cooldown[ip] = now + 300
                 self._alert("warn", "pair-code brute force", peer_ip=ip, count=n)
 
-        if device_id is not None and event in {"hello_ok", "relay"}:
+        if device_id is not None and event in {
+            "hello_ok",
+            "relay",
+            "prekey_message",
+            "publish_prekeys",
+            "fetch_prekeys",
+        }:
             seen = self._device_ips[device_id]
             seen[ip] = now + _WINDOW_SECONDS
             # Expire stale entries.

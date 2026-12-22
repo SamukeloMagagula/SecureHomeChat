@@ -108,6 +108,9 @@ class HubState:
         # memory on purpose, matching the rest of hub state — a reboot
         # just forces every client to re-publish on reconnect.
         self.prekey_bundles: Dict[str, PublishedBundle] = {}
+        # Last fetch time per (fetcher_device_id, target_device_id) — used
+        # to rate-limit one requester from draining a target's OPK pool.
+        self.fetch_cooldown: Dict[tuple, float] = {}
         # Audit sink. Always present — if the caller didn't supply one, we
         # write to the default path; a test can hand in a throwaway dir.
         self.audit: AuditLogger = audit if audit is not None else AuditLogger()
@@ -358,8 +361,27 @@ OFFLINE_TTL_SECONDS = 7 * 24 * 3600  # Drop queued messages after a week.
 # soft target on the client side (~20); we allow a bit more so the hub
 # doesn't force-truncate an honest client, but refuse obvious abuse.
 MAX_OPKS_PER_DEVICE = 100
+# Total bundles the hub will hold. A publishing device must hold a live
+# session (pre-authenticated by _handle_hello), so this is effectively a
+# cap on simultaneously-paired-looking devices. Well above a household's
+# needs, well below memory concerns.
+MAX_PREKEY_BUNDLES = 1024
+# A bundle that hasn't been republished for this long is dropped so a
+# long-gone device cannot pin memory forever.
+PREKEY_BUNDLE_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+# Per-fetcher-per-target fetch cooldown. Prevents one requester from
+# draining a target's OPK pool to force an SPK-only (reduced forward
+# secrecy) handshake on later peers.
+FETCH_COOLDOWN_SECONDS = 30.0
 _HEX32 = __import__("re").compile(r"^[0-9a-f]{64}$")
 _HEX_SHORT = __import__("re").compile(r"^[0-9a-f]{1,64}$")
+
+
+def _sweep_prekey_bundles(state: "HubState") -> None:
+    now = time.time()
+    for device_id in list(state.prekey_bundles.keys()):
+        if now - state.prekey_bundles[device_id].updated_at > PREKEY_BUNDLE_TTL_SECONDS:
+            del state.prekey_bundles[device_id]
 
 
 def _sweep_offline_queue(state: "HubState") -> None:
@@ -467,6 +489,17 @@ async def _handle_publish_prekeys(
             return
         opks[opk_id] = opk_pub
 
+    _sweep_prekey_bundles(state)
+    if (
+        client.device_id not in state.prekey_bundles
+        and len(state.prekey_bundles) >= MAX_PREKEY_BUNDLES
+    ):
+        state.audit.record(
+            "publish_prekeys_full", peer=peer, device_id=client.device_id
+        )
+        await _send_error(client, "prekey store full", "prekeys_full")
+        return
+
     state.prekey_bundles[client.device_id] = PublishedBundle(
         signed_prekey_id=spk_id,
         signed_prekey_pub_hex=spk_pub,
@@ -517,11 +550,20 @@ async def _handle_fetch_prekeys(
     # already carries it, and we never want the hub to be the source of
     # truth for who someone is.
 
-    # Pop one OPK, if any. This is the hub's half of "one-time": once
-    # handed out, it's gone, even if the initiator never follows through.
+    # Cooldown: same fetcher hitting the same target twice in quick
+    # succession gets SPK-only on the second hit. Stops one requester
+    # draining the pool to force later peers down to SPK-only handshakes.
+    now = time.time()
+    cooldown_key = (client.device_id, target)
+    last = state.fetch_cooldown.get(cooldown_key, 0.0)
+    may_take_opk = (now - last) >= FETCH_COOLDOWN_SECONDS
+    state.fetch_cooldown[cooldown_key] = now
+
     opk_id: Optional[str] = None
     opk_pub: Optional[str] = None
-    if bundle.one_time_prekeys:
+    if may_take_opk and bundle.one_time_prekeys:
+        # Hub's half of "one-time": once handed out, it's gone, even if
+        # the initiator never follows through.
         opk_id, opk_pub = next(iter(bundle.one_time_prekeys.items()))
         del bundle.one_time_prekeys[opk_id]
 
@@ -639,6 +681,10 @@ async def _serve_one(
     try:
         while True:
             env = await read_envelope(reader)
+            # Tick the per-IP rate counter once per envelope regardless of
+            # type, so a flood of malformed frames that get rejected inside
+            # a handler still burns rate budget and trips the cooldown.
+            state.audit.record("envelope", peer=peer, device_id=client.device_id)
             # A session can be put in cooldown at any point by the audit
             # watcher (envelope flood, repeated bad pair codes, etc). Break
             # out cleanly so the finally block records the disconnect.

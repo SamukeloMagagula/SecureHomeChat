@@ -190,6 +190,33 @@ def test_fetch_rejects_bad_device_id() -> None:
     assert fetcher.writer.sent[-1].type == "error"  # type: ignore[attr-defined]
 
 
+def test_fetch_cooldown_blocks_opk_drain_from_one_requester() -> None:
+    state = _hub_state()
+    owner = _fake_client("bbbbbbbbbbbbbbbb")
+    state.clients[owner.device_id] = owner
+    _publish(state, owner, opk_count=3)
+
+    fetcher = _fake_client("cccccccccccccccc")
+    # First fetch: gets an OPK.
+    asyncio.run(hub._handle_fetch_prekeys(state, fetcher, {"device_id": owner.device_id}))
+    first = fetcher.writer.sent[-1]  # type: ignore[attr-defined]
+    assert first.body["opk_id"] is not None
+
+    # Second fetch by same requester within the window: SPK-only, no OPK.
+    asyncio.run(hub._handle_fetch_prekeys(state, fetcher, {"device_id": owner.device_id}))
+    second = fetcher.writer.sent[-1]  # type: ignore[attr-defined]
+    assert second.body["found"] is True
+    assert second.body["opk_id"] is None
+    # Pool was not touched the second time.
+    assert len(state.prekey_bundles[owner.device_id].one_time_prekeys) == 2
+
+    # A different requester still gets one.
+    other = _fake_client("dddddddddddddddd")
+    asyncio.run(hub._handle_fetch_prekeys(state, other, {"device_id": owner.device_id}))
+    third = other.writer.sent[-1]  # type: ignore[attr-defined]
+    assert third.body["opk_id"] is not None
+
+
 def test_fetch_when_owner_offline_omits_identity() -> None:
     state = _hub_state()
     owner = _fake_client("bbbbbbbbbbbbbbbb")
