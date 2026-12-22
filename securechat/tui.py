@@ -585,6 +585,18 @@ class SecureChatApp(App):
                 f"prekey_message from unknown device {from_id} — ignored."
             )
             return
+        # Refuse to blow away a live ratchet session with a fresh X3DH.
+        # Without this a replayed prekey_message (especially one that
+        # didn't consume an OPK) would reset the session and destroy
+        # the forward-secrecy chain. If the user really wants to reset,
+        # they `/forget` the contact and re-pair.
+        if self._load_ratchet(from_id) is not None:
+            self._log_system(
+                f"Ignoring prekey_message from {contact.display_name}: "
+                "session already established. Run /forget then re-pair "
+                "to reset."
+            )
+            return
         if self._prekey_secrets is None:
             self._log_system("No prekey secrets loaded; cannot accept session.")
             return
@@ -599,8 +611,6 @@ class SecureChatApp(App):
             self._log_system(f"prekey_message from {from_id} missing X3DH header; dropped.")
             return
 
-        # Build a view of our secrets for x3dh_accept and only consume
-        # the OPK after the shared secret derives cleanly.
         try:
             shared = ratchet.x3dh_accept(
                 self._prekey_secrets,
@@ -611,30 +621,28 @@ class SecureChatApp(App):
             self._log_system(f"Rejected prekey_message from {contact.display_name}: {err}")
             return
 
-        # Remove the OPK from disk now that we've committed to using it.
-        opk_id = header.x3dh.get("opk") if isinstance(header.x3dh, dict) else None
-        if opk_id is not None:
-            sessions.consume_opk(str(opk_id), home=self.home)
-            # Refresh the in-memory copy so future accepts see the pop.
-            self._prekey_secrets = sessions.load_prekey_secrets(home=self.home)
-
-        # The responder's initial DH key pair is our signed prekey. We
-        # have the private half; derive the public so `init_as_responder`
-        # has both.
-        if self._prekey_secrets is None:
-            return
+        # Build a fresh responder state and try to decrypt BEFORE
+        # committing any disk state. A junk prekey_message with a
+        # correct-looking x3dh_header but bogus GCM blob must not be
+        # able to drain our OPK pool by making us pop the OPK before
+        # authentication succeeds.
         spk_priv = self._prekey_secrets.signed_prekey_priv
         spk_pub = sessions._derive_pub(spk_priv)
         state = ratchet.init_as_responder(shared, spk_priv, spk_pub)
-
-        # Decrypt the initiator's first message.
         aad = crypto.peer_aad(from_id, self.stored.device_id)
         try:
             plaintext = ratchet.decrypt(state, header, blob, aad=aad)
         except Exception as err:
-            self._log_system(f"Could not decrypt first ratchet message from {contact.display_name}: {err}")
+            self._log_system(
+                f"Could not decrypt first ratchet message from {contact.display_name}: {err}"
+            )
             return
 
+        # AEAD verified. Only now consume the OPK and persist the session.
+        opk_id = header.x3dh.get("opk") if isinstance(header.x3dh, dict) else None
+        if opk_id is not None:
+            sessions.consume_opk(str(opk_id), home=self.home)
+            self._prekey_secrets = sessions.load_prekey_secrets(home=self.home)
         self._save_ratchet(from_id, state)
         # Promote the contact to v2 so subsequent sends use the ratchet.
         if contact.protocol != "v2-ratchet":
