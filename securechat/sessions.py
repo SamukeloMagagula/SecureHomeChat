@@ -36,20 +36,28 @@ def _atomic_write_private(path: Path, data: str) -> None:
     tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        payload = data.encode("utf-8")
-        view = memoryview(payload)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    if os.name != "nt":
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
+            payload = data.encode("utf-8")
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except BaseException:
+        # Never leave a half-written private-key file on disk.
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
             pass
-    os.replace(tmp, path)
+        raise
 
 
 # --- paths ------------------------------------------------------------------
