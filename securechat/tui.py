@@ -964,23 +964,45 @@ class SecureChatApp(App):
         if contact is None:
             self._log_system(f"No contact matches {device_id}.")
             return
+        # Order matters:
+        # 1. Remove the contact and persist that first — the user asked
+        #    for the contact to be gone, and this step must survive a
+        #    later failure.
+        # 2. Rotate the SPK and refresh our in-memory copy synchronously,
+        #    so any later `_on_prekey_message` uses the new SPK private.
+        #    If rotation fails, fail closed: drop `_prekey_secrets` so
+        #    accepts refuse until the user retries or restarts.
+        # 3. Only then delete the stored session file.
+        # 4. Republish the bundle so other peers can keep starting
+        #    sessions with us.
         del self.contacts[contact.device_id]
         self.messages.pop(contact.device_id, None)
         self._seen_ids.pop(contact.device_id, None)
         self._ratchet_states.pop(contact.device_id, None)
-        sessions.delete_session(contact.device_id, home=self.home)
-        # Rotate the signed prekey so any prekey_message a hub captured
-        # before this /forget can no longer be accepted on re-pair. An
-        # OPK that was never consumed is safer too, but we can't tell
-        # which was offered to whom, so SPK rotation is the catch-all.
-        sessions.rotate_signed_prekey(home=self.home)
-        if self.connection is not None:
-            # Republish so other contacts can still start sessions with
-            # us after the rotation.
-            asyncio.create_task(self._publish_our_prekeys())
         if self.active_contact == contact.device_id:
             self.active_contact = None
         identity.save_contacts(self.contacts, self.home)
+
+        try:
+            new_secrets = sessions.rotate_signed_prekey(home=self.home)
+        except Exception as err:
+            # Fail closed: without a fresh SPK we cannot safely accept a
+            # new prekey_message from this contact, and republish would
+            # advertise the same bundle a hub may already have captured.
+            self._prekey_secrets = None
+            self._log_system(
+                f"WARNING: signed-prekey rotation failed ({err}). "
+                "Incoming session upgrades are refused until you restart."
+            )
+        else:
+            if new_secrets is not None:
+                self._prekey_secrets = new_secrets
+
+        sessions.delete_session(contact.device_id, home=self.home)
+
+        if self.connection is not None and self._prekey_secrets is not None:
+            asyncio.create_task(self._publish_our_prekeys())
+
         self._refresh_contacts()
         self._log_system(f"Forgot {contact.display_name} ({contact.device_id}).")
 
