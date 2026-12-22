@@ -218,12 +218,17 @@ class SecureChatApp(App):
             return
         try:
             while True:
-                env = await protocol.read_envelope(conn.reader)
-                self._handle_envelope(env)
-        except asyncio.IncompleteReadError:
-            self._log_system("Hub closed the connection.")
-        except Exception as err:
-            self._log_system(f"Read error: {err}")
+                try:
+                    env = await protocol.read_envelope(conn.reader)
+                except asyncio.IncompleteReadError:
+                    self._log_system("Hub closed the connection.")
+                    return
+                # A malformed inner frame must not end the session — one bad
+                # envelope from the hub shouldn't knock the client offline.
+                try:
+                    self._handle_envelope(env)
+                except Exception as err:
+                    self._log_system(f"Dropped malformed frame: {err}")
         finally:
             if self.connection is conn:
                 self.connection = None
@@ -345,10 +350,13 @@ class SecureChatApp(App):
             self._log_system(f"Could not decrypt message from {from_id}: {err}")
             return
 
-        if payload["type"] != protocol.MSG_TYPE_TEXT:
+        if payload.get("type") != protocol.MSG_TYPE_TEXT:
             return
 
-        msg_body = payload.get("body", {}) or {}
+        msg_body = payload.get("body")
+        if not isinstance(msg_body, dict):
+            self._log_system(f"Message from {contact.display_name} had a bad body; dropped.")
+            return
         msg_id = str(msg_body.get("id") or "")
         if not msg_id:
             # Reject unauthenticated id-less messages — they'd let a hub replay
@@ -365,8 +373,15 @@ class SecureChatApp(App):
         seen.append(msg_id)
 
         # sent_at comes from the sender's own clock, inside the encrypted
-        # payload, not from the hub envelope.
-        inner_sent_at = float(msg_body.get("sent_at") or time.time())
+        # payload, not from the hub envelope. Reject non-finite values so a
+        # hostile sender can't inject NaN/inf and poison the UI.
+        raw_sent_at = msg_body.get("sent_at")
+        try:
+            inner_sent_at = float(raw_sent_at) if raw_sent_at is not None else time.time()
+            if not (inner_sent_at == inner_sent_at and inner_sent_at not in (float("inf"), float("-inf"))):
+                raise ValueError("non-finite sent_at")
+        except (TypeError, ValueError):
+            inner_sent_at = time.time()
         text = _sanitize_text(str(msg_body.get("text") or ""), max_len=4096)
         msg = Message(
             sender_device_id=from_id,

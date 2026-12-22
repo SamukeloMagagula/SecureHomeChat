@@ -311,6 +311,20 @@ async def _handle_pair_request(
 MAX_RELAY_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB per message; well above any text.
 DEVICE_ID_PATTERN = __import__("re").compile(r"^[0-9a-f]{16}$")
 MAX_OFFLINE_RECIPIENTS = 256
+OFFLINE_TTL_SECONDS = 7 * 24 * 3600  # Drop queued messages after a week.
+
+
+def _sweep_offline_queue(state: "HubState") -> None:
+    """Drop expired queued messages and empty queues. Called on every relay
+    so an abandoned device id cannot pin memory indefinitely."""
+    now = time.time()
+    for device_id in list(state.offline_queue.keys()):
+        queue = state.offline_queue[device_id]
+        fresh = [m for m in queue if now - m.queued_at < OFFLINE_TTL_SECONDS]
+        if fresh:
+            state.offline_queue[device_id] = fresh
+        else:
+            del state.offline_queue[device_id]
 
 
 async def _handle_relay(
@@ -358,6 +372,7 @@ async def _handle_relay(
     # Offline or write failed: queue, bounded. Also bound the number of
     # distinct recipient queues so a hostile client cannot create unbounded
     # map entries by addressing many fresh ids.
+    _sweep_offline_queue(state)
     if to not in state.offline_queue and len(state.offline_queue) >= MAX_OFFLINE_RECIPIENTS:
         await _send_error(client, "offline queue full", "queue_full")
         return

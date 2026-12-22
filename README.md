@@ -139,6 +139,14 @@ address any command by a unique prefix, so `/verify 1a2b` is usually enough.
   home LAN threat model this is fine today; if you want to migrate later,
   identity.py is the single place to change.
 - **Hub metadata.** The hub sees who talked to whom and when.
+- **No pinned hub identity.** A client trusts whatever answers on the
+  configured host/port. On your home LAN this is usually fine; on a
+  hostile network, run the hub over a Tailscale/WireGuard tunnel or
+  behind TLS with a pinned certificate.
+- **Replay state is in-memory.** The per-contact replay window resets on
+  client restart, so a captured ciphertext can in principle be delivered
+  once per session. Content-level duplicates are easy to spot; durable
+  counters are on the roadmap.
 
 ## Files on disk
 
