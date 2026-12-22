@@ -16,10 +16,13 @@ end-to-end from identity keys, so the hub cannot read messages.
 from __future__ import annotations
 
 import asyncio
-import json
+import hashlib
+import hmac
 import time
+import uuid
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional
 
 from textual import on
 from textual.app import App, ComposeResult
@@ -28,6 +31,21 @@ from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, ListItem, ListView, Label, Log
 
 from . import crypto, identity, protocol
+
+
+HELLO_CHALLENGE_TAG = b"securechat-hello-v1"
+# Keep the last N message ids seen per contact so a replayed ciphertext
+# can be spotted and dropped. 256 is plenty for a chat UI and bounded.
+REPLAY_WINDOW = 256
+
+
+def _sanitize_text(raw: str, max_len: int = 500) -> str:
+    """Strip control characters so a hostile peer or hub can't rewrite the UI
+    by embedding newlines or escape sequences in a display name or message."""
+    cleaned = "".join(
+        c if c.isprintable() or c == " " else "?" for c in raw
+    )
+    return cleaned[:max_len]
 
 
 # --- connection -------------------------------------------------------------
@@ -97,6 +115,13 @@ class SecureChatApp(App):
         self.messages: Dict[str, List[Message]] = {}
         self.connection: Optional[HubConnection] = None
         self._reader_task: Optional[asyncio.Task] = None
+        # pair_ok is only accepted while we have a pairing in flight. Set by
+        # /pair, cleared on first reply. Without this a hostile hub could
+        # push a fabricated pair_ok with the attacker's public key at any
+        # moment and the client would silently install it as a contact.
+        self._pairing_pending: bool = False
+        # Short per-contact seen-id window for replay detection.
+        self._seen_ids: Dict[str, Deque[str]] = {}
 
     # --- layout -------------------------------------------------------------
 
@@ -141,6 +166,50 @@ class SecureChatApp(App):
                 },
             )
         )
+
+        # Answer the hub's proof-of-possession challenge before anything else.
+        # If the first frame isn't a challenge, the hub is either an older
+        # build or not a hub at all — either way, abort.
+        try:
+            challenge = await asyncio.wait_for(
+                protocol.read_envelope(self.connection.reader), timeout=10
+            )
+        except Exception as err:
+            self._log_system(f"Hub handshake failed: {err}")
+            self.connection.close()
+            self.connection = None
+            return
+
+        if challenge.type != "challenge":
+            self._log_system(
+                "Hub did not request proof of key possession — refusing to continue."
+            )
+            self.connection.close()
+            self.connection = None
+            return
+
+        try:
+            hub_pub = bytes.fromhex(str(challenge.body.get("hub_pub") or ""))
+            nonce = bytes.fromhex(str(challenge.body.get("nonce") or ""))
+            if len(hub_pub) != crypto.PUBKEY_LEN or len(nonce) != 32:
+                raise ValueError("bad challenge shape")
+        except ValueError as err:
+            self._log_system(f"Bad challenge from hub: {err}")
+            self.connection.close()
+            self.connection = None
+            return
+
+        key = crypto.session_key(self.identity.private_key, hub_pub)
+        my_pub = bytes.fromhex(self.stored.public_key_hex)
+        mac = hmac.new(
+            key, HELLO_CHALLENGE_TAG + nonce + my_pub + hub_pub, hashlib.sha256
+        ).digest()
+        await self.connection.send(
+            protocol.Envelope(
+                type="challenge_response", body={"mac": mac.hex()}
+            )
+        )
+
         self._reader_task = asyncio.create_task(self._read_loop())
 
     async def _read_loop(self) -> None:
@@ -176,15 +245,60 @@ class SecureChatApp(App):
             self._on_relay(env.body)
         elif env.type == "error":
             self._log_system(f"Hub error: {env.body.get('message')}")
+            # A hub-reported error during pairing tears down the pending
+            # state so a later unsolicited pair_ok still gets rejected.
+            self._pairing_pending = False
 
     # --- pairing ------------------------------------------------------------
 
     def _on_pair_ok(self, body: Dict) -> None:
+        # Only accept pair_ok if we actually asked to pair. A rogue hub (or
+        # anyone who can impersonate it) could otherwise push an attacker's
+        # public key tagged with a real device id at any moment and the
+        # client used to silently install it as a contact.
+        if not self._pairing_pending:
+            self._log_system("Unsolicited pairing reply ignored.")
+            return
+        self._pairing_pending = False
+
         device_id = str(body.get("device_id") or "")
-        display_name = str(body.get("display_name") or "Unknown")
-        public_key_hex = str(body.get("public_key_hex") or "")
+        display_name = _sanitize_text(str(body.get("display_name") or "Unknown"), max_len=64)
+        public_key_hex = str(body.get("public_key_hex") or "").lower()
         if not device_id or not public_key_hex:
             self._log_system("Pairing reply malformed; ignoring.")
+            return
+
+        # Public key must parse and be 32 bytes.
+        try:
+            pub = bytes.fromhex(public_key_hex)
+            crypto.load_pubkey(pub)
+        except (ValueError, Exception) as err:
+            self._log_system(f"Pairing reply had an unusable key: {err}")
+            return
+
+        # Device id must be the fingerprint of the key the hub is offering —
+        # otherwise the hub is lying about who the key belongs to.
+        if crypto.device_id_from_pubkey(pub) != device_id:
+            self._log_system(
+                "Pairing reply's device id does not match its public key — refusing."
+            )
+            return
+
+        # Silent key changes are refused. If the contact already exists:
+        #   * same key: keep display name and verified flag.
+        #   * different key: warn loudly; the user must /forget first.
+        existing = self.contacts.get(device_id)
+        if existing is not None:
+            if existing.public_key_hex.lower() != public_key_hex:
+                self._log_system(
+                    f"WARNING: a different key was offered for {device_id}. "
+                    "This could be a MITM. Refused. Run /forget "
+                    f"{device_id} first if you really want to re-pair."
+                )
+                return
+            self._log_system(
+                f"Already paired with {existing.display_name} ({device_id})."
+            )
             return
 
         contact = identity.Contact(
@@ -198,13 +312,14 @@ class SecureChatApp(App):
         self._refresh_contacts()
 
         safety = crypto.safety_number(
-            bytes.fromhex(self.stored.public_key_hex),
-            bytes.fromhex(public_key_hex),
+            bytes.fromhex(self.stored.public_key_hex), pub
         )
         self._log_system(f"Paired with {display_name} ({device_id}).")
         self._log_system("Confirm this safety number out of band:")
         self._log_system(f"  {safety}")
-        self._log_system(f"Then run:  /verify {device_id}")
+        self._log_system(
+            f"Then run:  /verify {device_id} confirm  to mark it trusted."
+        )
 
     # --- relay / messages ---------------------------------------------------
 
@@ -220,7 +335,11 @@ class SecureChatApp(App):
                 self.identity.private_key,
                 bytes.fromhex(contact.public_key_hex),
             )
-            plaintext = crypto.decrypt(key, bytes.fromhex(ciphertext_hex))
+            # AAD binds the ciphertext to a specific sender -> recipient
+            # direction; a captured A->B frame cannot be replayed as B->A
+            # or routed to a different pair.
+            aad = crypto.peer_aad(from_id, self.stored.device_id)
+            plaintext = crypto.decrypt(key, bytes.fromhex(ciphertext_hex), aad)
             payload = protocol.parse_peer_payload(plaintext)
         except Exception as err:
             self._log_system(f"Could not decrypt message from {from_id}: {err}")
@@ -228,12 +347,32 @@ class SecureChatApp(App):
 
         if payload["type"] != protocol.MSG_TYPE_TEXT:
             return
-        text = str(payload.get("body", {}).get("text") or "")
+
+        msg_body = payload.get("body", {}) or {}
+        msg_id = str(msg_body.get("id") or "")
+        if not msg_id:
+            # Reject unauthenticated id-less messages — they'd let a hub replay
+            # the same ciphertext forever.
+            self._log_system(f"Message from {contact.display_name} missing id; dropped.")
+            return
+
+        # Replay window per contact. GCM already guarantees integrity of the
+        # payload, but a hub can still replay the same valid ciphertext: this
+        # catches that.
+        seen = self._seen_ids.setdefault(from_id, deque(maxlen=REPLAY_WINDOW))
+        if msg_id in seen:
+            return
+        seen.append(msg_id)
+
+        # sent_at comes from the sender's own clock, inside the encrypted
+        # payload, not from the hub envelope.
+        inner_sent_at = float(msg_body.get("sent_at") or time.time())
+        text = _sanitize_text(str(msg_body.get("text") or ""), max_len=4096)
         msg = Message(
             sender_device_id=from_id,
             direction="in",
             text=text,
-            sent_at=float(body.get("sent_at") or time.time()),
+            sent_at=inner_sent_at,
         )
         self.messages.setdefault(from_id, []).append(msg)
         if self.active_contact == from_id:
@@ -245,14 +384,28 @@ class SecureChatApp(App):
         if self.connection is None:
             self._log_system("Not connected to the hub.")
             return
+        if not contact.verified:
+            # First send to an unverified contact needs an explicit opt-in so
+            # a silent MITM-at-pair-time doesn't leak content before the safety
+            # number is compared.
+            self._log_system(
+                f"{contact.display_name} is not verified. Compare the safety "
+                f"number and run /verify {contact.device_id} confirm. "
+                "To send anyway this once, prefix the message with `!`."
+            )
+            if not text.startswith("!"):
+                return
+            text = text[1:]
         key = crypto.session_key(
             self.identity.private_key,
             bytes.fromhex(contact.public_key_hex),
         )
         payload = protocol.build_peer_payload(
-            protocol.MSG_TYPE_TEXT, {"text": text}
+            protocol.MSG_TYPE_TEXT,
+            {"id": uuid.uuid4().hex, "text": text, "sent_at": time.time()},
         )
-        ciphertext = crypto.encrypt(key, payload)
+        aad = crypto.peer_aad(self.stored.device_id, contact.device_id)
+        ciphertext = crypto.encrypt(key, payload, aad)
         await self.connection.send(
             protocol.Envelope(
                 type="relay",
@@ -273,24 +426,31 @@ class SecureChatApp(App):
 
     def _log_system(self, message: str) -> None:
         log = self.query_one("#log", Log)
-        log.write_line(f"* {message}")
+        # Indent any continuation lines so a newline in the payload can't
+        # fake the `*`, `>` or `<` prefixes of a system line.
+        for i, line in enumerate(_sanitize_text(message, max_len=4096).splitlines() or [""]):
+            log.write_line(("* " if i == 0 else "  ") + line)
 
     def _log_message(self, sender: str, text: str, direction: str) -> None:
         log = self.query_one("#log", Log)
         prefix = ">" if direction == "out" else "<"
-        log.write_line(f"{prefix} {sender}: {text}")
+        safe_sender = _sanitize_text(sender, max_len=64)
+        for i, line in enumerate(_sanitize_text(text, max_len=4096).splitlines() or [""]):
+            log.write_line((f"{prefix} {safe_sender}: " if i == 0 else "  ") + line)
 
     def _refresh_contacts(self) -> None:
         view = self.query_one("#contact-list", ListView)
         view.clear()
         for contact in self.contacts.values():
             marker = "✓" if contact.verified else "?"
-            view.append(
-                ListItem(
-                    Label(f"{marker} {contact.display_name} [{contact.device_id[:8]}]"),
-                    id=f"c-{contact.device_id}",
-                )
+            # markup=False so brackets or square-bracketed sequences in a
+            # display name cannot be interpreted as Rich markup.
+            display = _sanitize_text(contact.display_name, max_len=32)
+            label = Label(
+                f"{marker} {display} [{contact.device_id[:8]}]",
+                markup=False,
             )
+            view.append(ListItem(label, id=f"c-{contact.device_id}"))
 
     def _switch_contact(self, device_id: str) -> None:
         self.active_contact = device_id
@@ -346,7 +506,8 @@ class SecureChatApp(App):
         cmd, args = parts[0].lower(), parts[1:]
         if cmd == "help":
             self._log_system(
-                "Commands: /pair <code>, /verify <device_id>, "
+                "Commands: /pair [code], /verify <device_id> [confirm], "
+                "/unverify <device_id>, /forget <device_id>, "
                 "/rename <device_id> <name>, /quit"
             )
         elif cmd == "pair":
@@ -357,15 +518,27 @@ class SecureChatApp(App):
                     f"to run `/pair {code}`:"
                 )
                 self._log_system(f"  {code}")
+                self._pairing_pending = True
                 await self._send_pair(code)
             else:
                 code = crypto.normalize_pair_code(args[0])
+                self._pairing_pending = True
                 await self._send_pair(code)
         elif cmd == "verify":
-            if len(args) != 1:
-                self._log_system("Usage: /verify <device_id>")
+            if not args:
+                self._log_system("Usage: /verify <device_id> [confirm]")
                 return
-            await self._verify(args[0])
+            await self._verify(args[0], confirm=(len(args) > 1 and args[1].lower() == "confirm"))
+        elif cmd == "unverify":
+            if len(args) != 1:
+                self._log_system("Usage: /unverify <device_id>")
+                return
+            await self._set_verified(args[0], False)
+        elif cmd == "forget":
+            if len(args) != 1:
+                self._log_system("Usage: /forget <device_id>")
+                return
+            await self._forget(args[0])
         elif cmd == "rename":
             if len(args) < 2:
                 self._log_system("Usage: /rename <device_id> <new name>")
@@ -384,13 +557,20 @@ class SecureChatApp(App):
             protocol.Envelope(type="pair_request", body={"code": code})
         )
 
-    async def _verify(self, device_id: str) -> None:
+    def _resolve_contact(self, device_id: str) -> Optional[identity.Contact]:
         contact = self.contacts.get(device_id)
-        if contact is None:
-            # Allow verification by prefix for convenience.
-            matches = [c for c in self.contacts.values() if c.device_id.startswith(device_id)]
-            if len(matches) == 1:
-                contact = matches[0]
+        if contact is not None:
+            return contact
+        matches = [c for c in self.contacts.values() if c.device_id.startswith(device_id)]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    async def _verify(self, device_id: str, confirm: bool = False) -> None:
+        # Two-step: `/verify <id>` shows the safety number only and does not
+        # change state. `/verify <id> confirm` marks it trusted. Avoids the
+        # old footgun where typing the command alone promoted the key.
+        contact = self._resolve_contact(device_id)
         if contact is None:
             self._log_system(f"No contact matches {device_id}.")
             return
@@ -400,29 +580,50 @@ class SecureChatApp(App):
         )
         self._log_system(f"Safety number for {contact.display_name}:")
         self._log_system(f"  {safety}")
-        contact.verified = True
-        self.contacts[contact.device_id] = contact
-        identity.save_contacts(self.contacts, self.home)
-        self._refresh_contacts()
-        self._log_system(
-            f"Marked {contact.display_name} as verified. Only do this once "
-            "you've compared the number above in person or on a trusted channel."
-        )
+        if not confirm:
+            self._log_system(
+                "Compare this with the other device out of band. If it matches, "
+                f"run:  /verify {contact.device_id} confirm"
+            )
+            return
+        await self._set_verified(contact.device_id, True)
 
-    async def _rename(self, device_id: str, new_name: str) -> None:
-        contact = self.contacts.get(device_id)
-        if contact is None:
-            matches = [c for c in self.contacts.values() if c.device_id.startswith(device_id)]
-            if len(matches) == 1:
-                contact = matches[0]
+    async def _set_verified(self, device_id: str, verified: bool) -> None:
+        contact = self._resolve_contact(device_id)
         if contact is None:
             self._log_system(f"No contact matches {device_id}.")
             return
-        contact.display_name = new_name
+        contact.verified = verified
         self.contacts[contact.device_id] = contact
         identity.save_contacts(self.contacts, self.home)
         self._refresh_contacts()
-        self._log_system(f"Renamed {contact.device_id} to {new_name}.")
+        state = "verified" if verified else "unverified"
+        self._log_system(f"Marked {contact.display_name} as {state}.")
+
+    async def _forget(self, device_id: str) -> None:
+        contact = self._resolve_contact(device_id)
+        if contact is None:
+            self._log_system(f"No contact matches {device_id}.")
+            return
+        del self.contacts[contact.device_id]
+        self.messages.pop(contact.device_id, None)
+        self._seen_ids.pop(contact.device_id, None)
+        if self.active_contact == contact.device_id:
+            self.active_contact = None
+        identity.save_contacts(self.contacts, self.home)
+        self._refresh_contacts()
+        self._log_system(f"Forgot {contact.display_name} ({contact.device_id}).")
+
+    async def _rename(self, device_id: str, new_name: str) -> None:
+        contact = self._resolve_contact(device_id)
+        if contact is None:
+            self._log_system(f"No contact matches {device_id}.")
+            return
+        contact.display_name = _sanitize_text(new_name, max_len=64)
+        self.contacts[contact.device_id] = contact
+        identity.save_contacts(self.contacts, self.home)
+        self._refresh_contacts()
+        self._log_system(f"Renamed {contact.device_id} to {contact.display_name}.")
 
     async def on_unmount(self) -> None:
         if self.connection is not None:

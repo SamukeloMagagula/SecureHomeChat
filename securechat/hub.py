@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -35,6 +38,8 @@ DEFAULT_PORT = 55555
 PAIR_CODE_TTL_SECONDS = 300  # 5 minutes
 MAX_QUEUED_PER_DEVICE = 200
 MAX_PAIR_CODES = 1000  # Bound on concurrent pending pair codes.
+HELLO_CHALLENGE_TAG = b"securechat-hello-v1"
+HANDSHAKE_TIMEOUT_SECONDS = 10
 
 
 logger = logging.getLogger("securechat.hub")
@@ -117,22 +122,39 @@ async def _broadcast_roster(state: HubState) -> None:
     env = Envelope(type="roster", body={"devices": state.roster()})
     for peer in list(state.clients.values()):
         try:
-            await peer.send(env)
+            # Short write timeout so a stuck peer can't hold up the roster
+            # broadcast or the handshake that triggered it.
+            await asyncio.wait_for(peer.send(env), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.warning("roster push to %s timed out; disconnecting", peer.device_id)
+            try:
+                peer.writer.close()
+            except Exception:
+                pass
         except Exception as err:
             logger.warning("roster push to %s failed: %s", peer.device_id, err)
 
 
+def _sanitize_display_name(raw: str) -> str:
+    """Strip control characters and limit length so a hostile peer can't
+    scribble over the UI by embedding newlines or escape sequences."""
+    cleaned = "".join(c for c in raw if c.isprintable() and c not in ("\n", "\r"))
+    return cleaned[:64] or "Unknown"
+
+
 async def _handle_hello(
     state: HubState,
+    reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     body: Dict[str, object],
 ) -> Optional[ConnectedClient]:
     try:
         public_key_hex = str(body["public_key_hex"])
-        display_name = str(body.get("display_name") or "Unknown")
+        raw_name = str(body.get("display_name") or "Unknown")
     except KeyError:
         writer.close()
         return None
+    display_name = _sanitize_display_name(raw_name)
 
     try:
         pubkey = bytes.fromhex(public_key_hex)
@@ -147,9 +169,48 @@ async def _handle_hello(
 
     device_id = crypto.device_id_from_pubkey(pubkey)
 
-    # One connection per device. A reconnect displaces the previous socket,
-    # which prevents a stuck ghost client from blocking the real one from
-    # ever reaching the hub again.
+    # Challenge–response: prove the client holds the private key for the
+    # public key it just presented. Without this, anyone on the LAN could
+    # connect with someone else's public key, displace their session, and
+    # drain their offline queue. The hub generates an ephemeral X25519 key
+    # and a random nonce; the client derives the same session key from its
+    # identity private key and returns an HMAC over the nonce + transcript.
+    eph = crypto.generate_identity()
+    nonce = os.urandom(32)
+    hub_pub_hex = eph.public_bytes.hex()
+    challenge = Envelope(
+        type="challenge",
+        body={"hub_pub": hub_pub_hex, "nonce": nonce.hex()},
+    )
+    try:
+        await send_envelope(writer, challenge)
+        resp = await asyncio.wait_for(read_envelope(reader), timeout=HANDSHAKE_TIMEOUT_SECONDS)
+    except (asyncio.TimeoutError, Exception) as err:
+        logger.info("handshake with %s aborted: %s", device_id, err)
+        writer.close()
+        return None
+
+    if resp.type != "challenge_response":
+        writer.close()
+        return None
+
+    try:
+        presented_mac = bytes.fromhex(str(resp.body.get("mac") or ""))
+    except ValueError:
+        writer.close()
+        return None
+
+    key = crypto.session_key(eph.private_key, pubkey)
+    expected = hmac.new(
+        key, HELLO_CHALLENGE_TAG + nonce + pubkey + eph.public_bytes, hashlib.sha256
+    ).digest()
+    if not hmac.compare_digest(expected, presented_mac):
+        logger.warning("device %s failed challenge; dropping", device_id)
+        writer.close()
+        return None
+
+    # Only now, after proof of key possession, take over the session slot
+    # and drain the offline queue.
     existing = state.clients.pop(device_id, None)
     if existing is not None:
         try:
@@ -176,7 +237,7 @@ async def _handle_hello(
     queued = state.offline_queue.pop(device_id, [])
     for msg in queued:
         try:
-            await client.send(msg.envelope)
+            await asyncio.wait_for(client.send(msg.envelope), timeout=5.0)
         except Exception as err:
             logger.warning("replay to %s failed: %s", device_id, err)
             break
@@ -247,6 +308,11 @@ async def _handle_pair_request(
     )
 
 
+MAX_RELAY_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB per message; well above any text.
+DEVICE_ID_PATTERN = __import__("re").compile(r"^[0-9a-f]{16}$")
+MAX_OFFLINE_RECIPIENTS = 256
+
+
 async def _handle_relay(
     state: HubState, client: ConnectedClient, body: Dict[str, object]
 ) -> None:
@@ -255,6 +321,18 @@ async def _handle_relay(
     if not to or not ciphertext_hex:
         await _send_error(client, "relay needs to+ciphertext", "bad_relay")
         return
+    # Device ids are 16 hex characters by construction. Refusing everything
+    # else prevents a malicious client from queueing messages at arbitrary
+    # keys and growing the offline map without bound.
+    if not DEVICE_ID_PATTERN.match(to):
+        await _send_error(client, "invalid recipient id", "bad_relay")
+        return
+    # Cap the ciphertext size well below the 1 MiB frame limit — a chat
+    # message is a few hundred bytes, and bounded relays keep a single
+    # client from using the queue as a scratch disk.
+    if len(ciphertext_hex) > MAX_RELAY_CIPHERTEXT_BYTES * 2:
+        await _send_error(client, "ciphertext too large", "bad_relay")
+        return
 
     env = Envelope(
         type="relay",
@@ -262,6 +340,9 @@ async def _handle_relay(
             "from": client.device_id,
             "from_name": client.display_name,
             "ciphertext": ciphertext_hex,
+            # sent_at is informational — the end-to-end protocol binds its
+            # own timestamp/counter inside the encrypted payload so a hub
+            # cannot replay or reorder messages without detection.
             "sent_at": time.time(),
         },
     )
@@ -269,15 +350,19 @@ async def _handle_relay(
     recipient = state.clients.get(to)
     if recipient is not None:
         try:
-            await recipient.send(env)
+            await asyncio.wait_for(recipient.send(env), timeout=5.0)
             return
         except Exception as err:
             logger.warning("relay to %s failed, queueing: %s", to, err)
 
-    # Offline or write failed: queue, bounded.
+    # Offline or write failed: queue, bounded. Also bound the number of
+    # distinct recipient queues so a hostile client cannot create unbounded
+    # map entries by addressing many fresh ids.
+    if to not in state.offline_queue and len(state.offline_queue) >= MAX_OFFLINE_RECIPIENTS:
+        await _send_error(client, "offline queue full", "queue_full")
+        return
     queue = state.offline_queue.setdefault(to, [])
     if len(queue) >= MAX_QUEUED_PER_DEVICE:
-        # Drop the oldest so a flood doesn't push out room for new.
         queue.pop(0)
     queue.append(QueuedMessage(envelope=env, queued_at=time.time()))
 
@@ -304,7 +389,7 @@ async def _serve_one(
         writer.close()
         return
 
-    client = await _handle_hello(state, writer, first.body)
+    client = await _handle_hello(state, reader, writer, first.body)
     if client is None:
         return
 

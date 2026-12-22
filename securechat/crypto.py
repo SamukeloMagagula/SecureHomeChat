@@ -33,6 +33,10 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 PUBKEY_LEN = 32
 NONCE_LEN = 12
 HKDF_INFO = b"securechat-v1-session"
+# Tag bound into AES-GCM AAD on every peer-to-peer message, so a ciphertext
+# intended for a specific direction (from -> to) cannot be replayed in the
+# other direction or reused outside this protocol.
+AEAD_TAG = b"securechat-v1-peer"
 
 
 # --- identity ---------------------------------------------------------------
@@ -159,6 +163,15 @@ def decrypt(key: bytes, blob: bytes, aad: bytes | None = None) -> bytes:
     aead = AESGCM(key)
     nonce, ciphertext = blob[:NONCE_LEN], blob[NONCE_LEN:]
     return aead.decrypt(nonce, ciphertext, aad)
+
+
+def peer_aad(from_device_id: str, to_device_id: str) -> bytes:
+    """AAD binding a ciphertext to a specific sender->recipient direction.
+
+    Verified at decryption: a message from A->B cannot be reflected as B->A,
+    and a ciphertext captured for one pair cannot be routed to another.
+    """
+    return AEAD_TAG + b"|" + from_device_id.encode("ascii") + b"|" + to_device_id.encode("ascii")
 
 
 # --- pairing code -----------------------------------------------------------
