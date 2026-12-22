@@ -80,6 +80,21 @@ class QueuedMessage:
     queued_at: float
 
 
+@dataclass
+class PublishedBundle:
+    """A responder's prekey bundle, as stored by the hub for later fetchers.
+
+    Identity key is not stored separately — the hub always serves the
+    `public_key_hex` it already knows for this device_id, so a client
+    cannot publish a bundle claiming someone else's identity.
+    """
+
+    signed_prekey_id: str
+    signed_prekey_pub_hex: str
+    one_time_prekeys: Dict[str, str]  # opk_id -> opk_pub_hex
+    updated_at: float
+
+
 class HubState:
     """Everything the hub needs to route a message or close cleanly."""
 
@@ -89,6 +104,10 @@ class HubState:
         # Keyed by recipient device_id; holds relay envelopes waiting for
         # that device to reconnect.
         self.offline_queue: Dict[str, List[QueuedMessage]] = {}
+        # Published prekey bundles, keyed by the owning device_id. Kept in
+        # memory on purpose, matching the rest of hub state — a reboot
+        # just forces every client to re-publish on reconnect.
+        self.prekey_bundles: Dict[str, PublishedBundle] = {}
         # Audit sink. Always present — if the caller didn't supply one, we
         # write to the default path; a test can hand in a throwaway dir.
         self.audit: AuditLogger = audit if audit is not None else AuditLogger()
@@ -335,6 +354,12 @@ MAX_RELAY_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB per message; well above any tex
 DEVICE_ID_PATTERN = __import__("re").compile(r"^[0-9a-f]{16}$")
 MAX_OFFLINE_RECIPIENTS = 256
 OFFLINE_TTL_SECONDS = 7 * 24 * 3600  # Drop queued messages after a week.
+# Caps on the published prekey material per device. OPK pool size is a
+# soft target on the client side (~20); we allow a bit more so the hub
+# doesn't force-truncate an honest client, but refuse obvious abuse.
+MAX_OPKS_PER_DEVICE = 100
+_HEX32 = __import__("re").compile(r"^[0-9a-f]{64}$")
+_HEX_SHORT = __import__("re").compile(r"^[0-9a-f]{1,64}$")
 
 
 def _sweep_offline_queue(state: "HubState") -> None:
@@ -414,6 +439,168 @@ async def _handle_relay(
     queue.append(QueuedMessage(envelope=env, queued_at=time.time()))
 
 
+async def _handle_publish_prekeys(
+    state: HubState, client: ConnectedClient, body: Dict[str, object]
+) -> None:
+    peer = client.writer.get_extra_info("peername")
+    spk_id = str(body.get("signed_prekey_id") or "")
+    spk_pub = str(body.get("signed_prekey_pub") or "")
+    opks_raw = body.get("one_time_prekeys") or {}
+
+    if not _HEX_SHORT.match(spk_id) or not _HEX32.match(spk_pub):
+        state.audit.record("publish_prekeys_bad", peer=peer, device_id=client.device_id)
+        await _send_error(client, "bad signed prekey", "bad_prekeys")
+        return
+    if not isinstance(opks_raw, dict):
+        await _send_error(client, "one_time_prekeys must be an object", "bad_prekeys")
+        return
+    if len(opks_raw) > MAX_OPKS_PER_DEVICE:
+        await _send_error(client, "too many one-time prekeys", "bad_prekeys")
+        return
+
+    opks: Dict[str, str] = {}
+    for raw_id, raw_pub in opks_raw.items():
+        opk_id = str(raw_id)
+        opk_pub = str(raw_pub)
+        if not _HEX_SHORT.match(opk_id) or not _HEX32.match(opk_pub):
+            await _send_error(client, "bad one-time prekey", "bad_prekeys")
+            return
+        opks[opk_id] = opk_pub
+
+    state.prekey_bundles[client.device_id] = PublishedBundle(
+        signed_prekey_id=spk_id,
+        signed_prekey_pub_hex=spk_pub,
+        one_time_prekeys=opks,
+        updated_at=time.time(),
+    )
+    state.audit.record(
+        "publish_prekeys",
+        peer=peer,
+        device_id=client.device_id,
+        extra={"opks": len(opks)},
+    )
+    await client.send(
+        Envelope(type="publish_prekeys_ok", body={"opk_count": len(opks)})
+    )
+
+
+async def _handle_fetch_prekeys(
+    state: HubState, client: ConnectedClient, body: Dict[str, object]
+) -> None:
+    peer = client.writer.get_extra_info("peername")
+    target = str(body.get("device_id") or "")
+    if not DEVICE_ID_PATTERN.match(target):
+        await _send_error(client, "invalid device id", "bad_fetch")
+        return
+
+    bundle = state.prekey_bundles.get(target)
+    if bundle is None:
+        state.audit.record(
+            "fetch_prekeys_miss",
+            peer=peer,
+            device_id=client.device_id,
+            extra={"target": target},
+        )
+        await client.send(
+            Envelope(type="prekey_bundle", body={"device_id": target, "found": False})
+        )
+        return
+
+    # Use the identity key the hub already knows for this device — a
+    # client cannot "publish" one that disagrees with its handshake key.
+    target_client = state.clients.get(target)
+    identity_pub_hex: Optional[str] = (
+        target_client.public_key_hex if target_client is not None else None
+    )
+    # If the owner isn't currently online, the hub still serves the
+    # bundle but omits identity_pub: the fetcher's pinned contact entry
+    # already carries it, and we never want the hub to be the source of
+    # truth for who someone is.
+
+    # Pop one OPK, if any. This is the hub's half of "one-time": once
+    # handed out, it's gone, even if the initiator never follows through.
+    opk_id: Optional[str] = None
+    opk_pub: Optional[str] = None
+    if bundle.one_time_prekeys:
+        opk_id, opk_pub = next(iter(bundle.one_time_prekeys.items()))
+        del bundle.one_time_prekeys[opk_id]
+
+    state.audit.record(
+        "fetch_prekeys",
+        peer=peer,
+        device_id=client.device_id,
+        extra={"target": target, "opk": bool(opk_id), "opks_left": len(bundle.one_time_prekeys)},
+    )
+    await client.send(
+        Envelope(
+            type="prekey_bundle",
+            body={
+                "device_id": target,
+                "found": True,
+                "identity_pub": identity_pub_hex,
+                "signed_prekey_id": bundle.signed_prekey_id,
+                "signed_prekey_pub": bundle.signed_prekey_pub_hex,
+                "opk_id": opk_id,
+                "opk_pub": opk_pub,
+            },
+        )
+    )
+
+
+async def _handle_prekey_message(
+    state: HubState, client: ConnectedClient, body: Dict[str, object]
+) -> None:
+    """A first-contact ratchet message — relays like `relay` but is
+    audited separately so a hub operator can see session establishment.
+    """
+    peer = client.writer.get_extra_info("peername")
+    to = str(body.get("to") or "")
+    ciphertext_hex = str(body.get("ciphertext") or "")
+    if not to or not ciphertext_hex:
+        await _send_error(client, "prekey_message needs to+ciphertext", "bad_prekey_msg")
+        return
+    if not DEVICE_ID_PATTERN.match(to):
+        await _send_error(client, "invalid recipient id", "bad_prekey_msg")
+        return
+    if len(ciphertext_hex) > MAX_RELAY_CIPHERTEXT_BYTES * 2:
+        await _send_error(client, "ciphertext too large", "bad_prekey_msg")
+        return
+
+    env = Envelope(
+        type="prekey_message",
+        body={
+            "from": client.device_id,
+            "from_name": client.display_name,
+            "ciphertext": ciphertext_hex,
+            "sent_at": time.time(),
+        },
+    )
+    state.audit.record(
+        "prekey_message",
+        peer=peer,
+        device_id=client.device_id,
+        size=len(ciphertext_hex) // 2,
+        extra={"to": to},
+    )
+
+    recipient = state.clients.get(to)
+    if recipient is not None:
+        try:
+            await asyncio.wait_for(recipient.send(env), timeout=5.0)
+            return
+        except Exception as err:
+            logger.warning("prekey_message to %s failed, queueing: %s", to, err)
+
+    _sweep_offline_queue(state)
+    if to not in state.offline_queue and len(state.offline_queue) >= MAX_OFFLINE_RECIPIENTS:
+        await _send_error(client, "offline queue full", "queue_full")
+        return
+    queue = state.offline_queue.setdefault(to, [])
+    if len(queue) >= MAX_QUEUED_PER_DEVICE:
+        queue.pop(0)
+    queue.append(QueuedMessage(envelope=env, queued_at=time.time()))
+
+
 # --- connection lifecycle ---------------------------------------------------
 
 
@@ -462,6 +649,12 @@ async def _serve_one(
                 await _handle_pair_request(state, client, env.body)
             elif env.type == "relay":
                 await _handle_relay(state, client, env.body)
+            elif env.type == "publish_prekeys":
+                await _handle_publish_prekeys(state, client, env.body)
+            elif env.type == "fetch_prekeys":
+                await _handle_fetch_prekeys(state, client, env.body)
+            elif env.type == "prekey_message":
+                await _handle_prekey_message(state, client, env.body)
             elif env.type == "ping":
                 await client.send(Envelope(type="pong", body={}))
             else:
