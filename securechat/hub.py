@@ -263,6 +263,9 @@ async def _handle_pair_request(
 ) -> None:
     peer = client.writer.get_extra_info("peername")
     code = str(body.get("code") or "").strip().lower()
+    # Record every attempt, so a guesser whose first tries happen to be
+    # well-formed codes still shows up in the audit counters.
+    state.audit.record("pair_attempt", peer=peer, device_id=client.device_id)
     if not code:
         state.audit.record("pair_fail", peer=peer, device_id=client.device_id, error="empty")
         await _send_error(client, "pair code is required", "bad_pair_code")
@@ -449,6 +452,12 @@ async def _serve_one(
     try:
         while True:
             env = await read_envelope(reader)
+            # A session can be put in cooldown at any point by the audit
+            # watcher (envelope flood, repeated bad pair codes, etc). Break
+            # out cleanly so the finally block records the disconnect.
+            if peer is not None and state.audit.is_cooled_down(peer[0]):
+                state.audit.record("rate_limited", peer=peer, device_id=client.device_id)
+                break
             if env.type == "pair_request":
                 await _handle_pair_request(state, client, env.body)
             elif env.type == "relay":

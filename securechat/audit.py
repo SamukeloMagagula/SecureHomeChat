@@ -31,8 +31,6 @@ from typing import Deque, Dict, Optional, Set, Tuple
 logger = logging.getLogger("securechat.audit")
 
 
-# How many events to keep per key in each sliding window.
-_WINDOW = 256
 # Seconds in each window.
 _WINDOW_SECONDS = 60.0
 # Rate thresholds per source IP.
@@ -41,6 +39,10 @@ RATE_KICK_PER_MIN = 1200      # 20/sec sustained
 PAIR_FAIL_WARN_PER_MIN = 5
 HELLO_FAIL_WARN_PER_MIN = 3
 IP_CHURN_WARN = 3             # distinct IPs for one device id in the window
+# Keep the deque large enough that the kick threshold is reachable, plus
+# headroom. Without this, maxlen silently caps observed rate below the
+# threshold and the cooldown never fires.
+_WINDOW = RATE_KICK_PER_MIN + 64
 
 
 def _default_log_dir() -> Path:
