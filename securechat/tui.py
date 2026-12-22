@@ -389,7 +389,13 @@ class SecureChatApp(App):
         aad = crypto.peer_aad(from_id, self.stored.device_id)
         try:
             if contact.protocol == "v2-ratchet":
-                state = self._load_ratchet(from_id)
+                try:
+                    state = self._load_ratchet(from_id)
+                except Exception as err:
+                    self._log_system(
+                        f"Ratchet state for {contact.display_name} unreadable: {err}"
+                    )
+                    return
                 if state is None:
                     self._log_system(
                         f"No ratchet session with {contact.display_name} yet — dropping relay."
@@ -438,17 +444,26 @@ class SecureChatApp(App):
         return header, raw[2 + hlen:]
 
     def _load_ratchet(self, device_id: str) -> Optional[ratchet.RatchetState]:
+        """Return the live ratchet state, or None if truly absent.
+
+        An unreadable session file raises — callers that use the return
+        value as a "no session exists" signal (e.g. `_on_prekey_message`)
+        must not treat corruption as absence, or a prekey_message could
+        silently blow away a broken-but-real session.
+        """
         state = self._ratchet_states.get(device_id)
         if state is not None:
             return state
-        try:
-            state = sessions.load_session(device_id, home=self.home)
-        except Exception as err:
-            self._log_system(f"Could not load ratchet state for {device_id}: {err}")
-            return None
+        state = sessions.load_session(device_id, home=self.home)
         if state is not None:
             self._ratchet_states[device_id] = state
         return state
+
+    def _session_file_exists(self, device_id: str) -> bool:
+        try:
+            return sessions.session_path(device_id, home=self.home).exists()
+        except ValueError:
+            return False
 
     def _save_ratchet(self, device_id: str, state: ratchet.RatchetState) -> None:
         self._ratchet_states[device_id] = state
@@ -588,9 +603,10 @@ class SecureChatApp(App):
         # Refuse to blow away a live ratchet session with a fresh X3DH.
         # Without this a replayed prekey_message (especially one that
         # didn't consume an OPK) would reset the session and destroy
-        # the forward-secrecy chain. If the user really wants to reset,
-        # they `/forget` the contact and re-pair.
-        if self._load_ratchet(from_id) is not None:
+        # the forward-secrecy chain. Use file existence, not a successful
+        # load — an unreadable session file still means "a session is
+        # supposed to exist" and must not be silently overwritten.
+        if from_id in self._ratchet_states or self._session_file_exists(from_id):
             self._log_system(
                 f"Ignoring prekey_message from {contact.display_name}: "
                 "session already established. Run /forget then re-pair "
@@ -716,7 +732,13 @@ class SecureChatApp(App):
             text = text[1:]
 
         if contact.protocol == "v2-ratchet":
-            state = self._load_ratchet(contact.device_id)
+            try:
+                state = self._load_ratchet(contact.device_id)
+            except Exception as err:
+                self._log_system(
+                    f"Ratchet state for {contact.display_name} unreadable: {err}"
+                )
+                return
             x3dh_header: Optional[Dict] = None
             if state is None:
                 # Freshly upgraded or freshly paired contact — start the
@@ -947,6 +969,15 @@ class SecureChatApp(App):
         self._seen_ids.pop(contact.device_id, None)
         self._ratchet_states.pop(contact.device_id, None)
         sessions.delete_session(contact.device_id, home=self.home)
+        # Rotate the signed prekey so any prekey_message a hub captured
+        # before this /forget can no longer be accepted on re-pair. An
+        # OPK that was never consumed is safer too, but we can't tell
+        # which was offered to whom, so SPK rotation is the catch-all.
+        sessions.rotate_signed_prekey(home=self.home)
+        if self.connection is not None:
+            # Republish so other contacts can still start sessions with
+            # us after the rotation.
+            asyncio.create_task(self._publish_our_prekeys())
         if self.active_contact == contact.device_id:
             self.active_contact = None
         identity.save_contacts(self.contacts, self.home)
