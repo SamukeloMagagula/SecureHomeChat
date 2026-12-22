@@ -983,22 +983,44 @@ class SecureChatApp(App):
             self.active_contact = None
         identity.save_contacts(self.contacts, self.home)
 
+        rotated = False
         try:
             new_secrets = sessions.rotate_signed_prekey(home=self.home)
-        except Exception as err:
-            # Fail closed: without a fresh SPK we cannot safely accept a
-            # new prekey_message from this contact, and republish would
-            # advertise the same bundle a hub may already have captured.
-            self._prekey_secrets = None
-            self._log_system(
-                f"WARNING: signed-prekey rotation failed ({err}). "
-                "Incoming session upgrades are refused until you restart."
-            )
-        else:
             if new_secrets is not None:
                 self._prekey_secrets = new_secrets
+                rotated = True
+        except Exception as err:
+            # Fail closed: without a fresh SPK we cannot safely accept a
+            # new prekey_message from this contact, and republishing
+            # would advertise the same bundle a hub may already have
+            # captured. Drop the whole pool on disk so the next session
+            # mints a fresh SPK from scratch — a bare restart with the
+            # old prekeys.json intact would NOT fix the bypass.
+            self._prekey_secrets = None
+            try:
+                sessions.prekey_secrets_path(self.home).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as unlink_err:
+                self._log_system(
+                    f"WARNING: could not clear prekey pool on rotation "
+                    f"failure ({unlink_err}). Delete "
+                    f"{sessions.prekey_secrets_path(self.home)} manually "
+                    "before using this device again."
+                )
+            self._log_system(
+                f"WARNING: signed-prekey rotation failed ({err}). The "
+                "local prekey pool has been dropped; a fresh one will be "
+                "generated on next connect. Session upgrades are refused "
+                "until then."
+            )
 
-        sessions.delete_session(contact.device_id, home=self.home)
+        # Only remove the session file if rotation succeeded. Otherwise
+        # keep it — losing both the SPK and the session at once leaves
+        # no path back to a usable state with this contact if they
+        # re-pair before we've regenerated.
+        if rotated:
+            sessions.delete_session(contact.device_id, home=self.home)
 
         if self.connection is not None and self._prekey_secrets is not None:
             asyncio.create_task(self._publish_our_prekeys())
