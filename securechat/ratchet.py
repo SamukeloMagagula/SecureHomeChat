@@ -40,6 +40,7 @@ The X3DH payload in turn is:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from dataclasses import dataclass, field
@@ -204,6 +205,7 @@ def x3dh_initiate(
 def x3dh_accept(
     secrets: PrekeySecrets,
     prekey_header: Dict[str, object],
+    expected_initiator_identity_pub: Optional[bytes] = None,
 ) -> bytes:
     """Responder half of X3DH.
 
@@ -211,7 +213,15 @@ def x3dh_accept(
     secrets and returns the same shared secret the initiator derived.
     One-time prekeys must be deleted by the caller once this returns —
     we don't mutate `secrets` so the caller controls persistence.
+
+    `expected_initiator_identity_pub`, if given, must match the `ik`
+    field of the header — a constant-time compare against the already
+    pinned contact's identity key. Pass it whenever the caller already
+    knows who the peer is (i.e. every time after initial pairing), so
+    a hub cannot pivot an incoming prekey_message onto a stranger.
     """
+    import hmac as _hmac
+
     spk_id = str(prekey_header.get("spk") or "")
     if spk_id != secrets.signed_prekey_id:
         raise ValueError("unknown signed prekey id")
@@ -221,6 +231,10 @@ def x3dh_accept(
         ik_pub = bytes.fromhex(str(prekey_header["ik"]))
     except (KeyError, ValueError) as err:
         raise ValueError(f"bad prekey header: {err}") from err
+
+    if expected_initiator_identity_pub is not None:
+        if not _hmac.compare_digest(ik_pub, expected_initiator_identity_pub):
+            raise ValueError("initiator identity does not match pinned contact")
 
     opk_priv: Optional[bytes] = None
     opk_id = prekey_header.get("opk")
@@ -424,30 +438,59 @@ def decrypt(
     aad: Optional[bytes] = None,
 ) -> bytes:
     """Decrypt an inbound message, performing a DH step if needed and
-    stashing any skipped keys for out-of-order arrivals."""
+    stashing any skipped keys for out-of-order arrivals.
+
+    State is never mutated until the AEAD tag verifies: a forged or
+    tampered message leaves the session exactly as it was, so an
+    attacker who can inject frames cannot destroy a live session.
+    """
     if len(blob) < _NONCE_LEN + 16:
         raise ValueError("ciphertext too short")
     nonce, ct = blob[:_NONCE_LEN], blob[_NONCE_LEN:]
     ad = header.encode() + (b"|" + aad if aad else b"")
 
-    # Already-stashed skipped key? Try it first.
+    # Already-stashed skipped key? Try it first. Only drop the entry
+    # once AEAD has succeeded, so a forged tag can't exhaust skipped
+    # keys by presenting a valid key_id with a bogus ciphertext.
     key_id = _skipped_key(header.dh, header.n)
-    mk = state.skipped.pop(key_id, None)
+    mk = state.skipped.get(key_id)
     if mk is not None:
-        return AESGCM(mk).decrypt(nonce, ct, ad)
+        pt = AESGCM(mk).decrypt(nonce, ct, ad)
+        del state.skipped[key_id]
+        return pt
 
-    if state.dh_recv_pub is None or header.dh != state.dh_recv_pub:
-        # Peer advanced their ratchet. Catch up: skip out-of-order
-        # messages in the previous chain, then do a DH step.
-        if state.chain_recv is not None:
-            _skip_message_keys(state, header.pn)
-        _dh_ratchet_step(state, header.dh)
+    # Work on a deep copy; commit only after the tag verifies.
+    work = copy.deepcopy(state)
+    if work.dh_recv_pub is None or header.dh != work.dh_recv_pub:
+        if work.chain_recv is not None:
+            _skip_message_keys(work, header.pn)
+        _dh_ratchet_step(work, header.dh)
 
-    _skip_message_keys(state, header.n)
-    assert state.chain_recv is not None
-    state.chain_recv, mk = _kdf_ck(state.chain_recv)
-    state.n_recv += 1
-    return AESGCM(mk).decrypt(nonce, ct, ad)
+    if header.n < work.n_recv:
+        # Duplicate or long-expired message in the current chain. Treat
+        # as a replay — the live `state.skipped` lookup above already
+        # covers legitimate out-of-order arrivals.
+        raise ValueError("duplicate or expired message")
+
+    _skip_message_keys(work, header.n)
+    if work.chain_recv is None:
+        raise ValueError("no receiving chain")
+    work.chain_recv, mk = _kdf_ck(work.chain_recv)
+    work.n_recv += 1
+    pt = AESGCM(mk).decrypt(nonce, ct, ad)  # raises before we commit
+    # Commit the advanced state. Replace fields individually so any
+    # external reference to `state` sees the update.
+    state.root_key = work.root_key
+    state.dh_send_priv = work.dh_send_priv
+    state.dh_send_pub = work.dh_send_pub
+    state.chain_send = work.chain_send
+    state.n_send = work.n_send
+    state.dh_recv_pub = work.dh_recv_pub
+    state.chain_recv = work.chain_recv
+    state.n_recv = work.n_recv
+    state.pn = work.pn
+    state.skipped = work.skipped
+    return pt
 
 
 def _skip_message_keys(state: RatchetState, until: int) -> None:

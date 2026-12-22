@@ -159,6 +159,60 @@ def test_state_json_roundtrip():
     assert ratchet.decrypt(bob2, hdr2, ct2) == b"m2"
 
 
+def _snapshot(state):
+    return state.to_json()
+
+
+def test_forged_tag_leaves_state_untouched():
+    alice, bob, x3dh = _establish()
+    hdr, ct = ratchet.encrypt(alice, b"m1", x3dh_header=x3dh)
+    # Flip a byte in the AEAD tag.
+    bad_ct = ct[:-1] + bytes([ct[-1] ^ 1])
+    before = _snapshot(bob)
+    with pytest.raises(Exception):
+        ratchet.decrypt(bob, hdr, bad_ct)
+    assert _snapshot(bob) == before
+    # Legit message still decrypts.
+    assert ratchet.decrypt(bob, hdr, ct) == b"m1"
+
+
+def test_replayed_message_in_current_chain_rejected():
+    alice, bob, x3dh = _establish()
+    hdr, ct = ratchet.encrypt(alice, b"m1", x3dh_header=x3dh)
+    assert ratchet.decrypt(bob, hdr, ct) == b"m1"
+    # Second delivery of the same header+ct is a replay in the current chain.
+    with pytest.raises(Exception):
+        ratchet.decrypt(bob, hdr, ct)
+
+
+def test_tampered_skipped_key_leaves_entry_in_place():
+    alice, bob, x3dh = _establish()
+    msgs = [ratchet.encrypt(alice, f"m{i}".encode(), x3dh_header=x3dh if i == 0 else None) for i in range(3)]
+    # Deliver the last one first — skipped keys for 0 and 1 go into bob.skipped.
+    assert ratchet.decrypt(bob, *msgs[2]) == b"m2"
+    assert len(bob.skipped) == 2
+    hdr0, ct0 = msgs[0]
+    bad_ct = ct0[:-1] + bytes([ct0[-1] ^ 0xff])
+    with pytest.raises(Exception):
+        ratchet.decrypt(bob, hdr0, bad_ct)
+    # The skipped key entry must still be there for the legit delivery.
+    assert ratchet._skipped_key(hdr0.dh, hdr0.n) in bob.skipped
+    assert ratchet.decrypt(bob, *msgs[0]) == b"m0"
+
+
+def test_x3dh_initiator_identity_pin_enforced():
+    alice_ik_priv, alice_ik_pub = _new_identity()
+    bundle, bob_secrets, _ = _responder_bundle()
+    opk_id, opk_pub = bundle.take_one_time()
+    _, header = ratchet.x3dh_initiate(alice_ik_priv, alice_ik_pub, bundle, opk_id, opk_pub)
+    # Wrong pin → refusal.
+    _, somebody_elses_pub = _new_identity()
+    with pytest.raises(ValueError):
+        ratchet.x3dh_accept(bob_secrets, header, expected_initiator_identity_pub=somebody_elses_pub)
+    # Right pin → accepted.
+    assert ratchet.x3dh_accept(bob_secrets, header, expected_initiator_identity_pub=alice_ik_pub)
+
+
 def test_forward_secrecy_mk_deleted_after_decrypt():
     alice, bob, x3dh = _establish()
     hdr, ct = ratchet.encrypt(alice, b"secret", x3dh_header=x3dh)
