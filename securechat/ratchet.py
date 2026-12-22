@@ -205,7 +205,7 @@ def x3dh_initiate(
 def x3dh_accept(
     secrets: PrekeySecrets,
     prekey_header: Dict[str, object],
-    expected_initiator_identity_pub: Optional[bytes] = None,
+    expected_initiator_identity_pub: bytes,
 ) -> bytes:
     """Responder half of X3DH.
 
@@ -214,11 +214,16 @@ def x3dh_accept(
     One-time prekeys must be deleted by the caller once this returns —
     we don't mutate `secrets` so the caller controls persistence.
 
-    `expected_initiator_identity_pub`, if given, must match the `ik`
-    field of the header — a constant-time compare against the already
-    pinned contact's identity key. Pass it whenever the caller already
-    knows who the peer is (i.e. every time after initial pairing), so
-    a hub cannot pivot an incoming prekey_message onto a stranger.
+    `expected_initiator_identity_pub` must match the `ik` field of the
+    header — a constant-time compare against the already pinned
+    contact's identity key. Required: SecureHomeChat only accepts a
+    ratchet handshake from someone the local user has already paired
+    with (see tui._on_prekey_message), so the caller always knows who
+    the peer is. Removing the optional-default closes a fail-open path
+    where a missed call-site would let the hub pivot an incoming
+    prekey_message onto a stranger. For a hypothetical future
+    first-contact path, add a distinctly named `x3dh_accept_unverified`
+    rather than relaxing this check.
     """
     import hmac as _hmac
 
@@ -232,9 +237,8 @@ def x3dh_accept(
     except (KeyError, ValueError) as err:
         raise ValueError(f"bad prekey header: {err}") from err
 
-    if expected_initiator_identity_pub is not None:
-        if not _hmac.compare_digest(ik_pub, expected_initiator_identity_pub):
-            raise ValueError("initiator identity does not match pinned contact")
+    if not _hmac.compare_digest(ik_pub, expected_initiator_identity_pub):
+        raise ValueError("initiator identity does not match pinned contact")
 
     opk_priv: Optional[bytes] = None
     opk_id = prekey_header.get("opk")

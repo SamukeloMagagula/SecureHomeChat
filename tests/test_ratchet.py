@@ -48,7 +48,7 @@ def _establish():
     shared_a, x3dh_header = ratchet.x3dh_initiate(
         alice_ik_priv, alice_ik_pub, bundle, opk_id, opk_pub
     )
-    shared_b = ratchet.x3dh_accept(bob_secrets, x3dh_header)
+    shared_b = ratchet.x3dh_accept(bob_secrets, x3dh_header, alice_ik_pub)
     assert shared_a == shared_b
 
     alice = ratchet.init_as_initiator(shared_a, spk_pub)
@@ -138,7 +138,7 @@ def test_header_encode_decode_roundtrip():
 def test_bad_x3dh_rejected():
     bundle, secrets, _ = _responder_bundle()
     with pytest.raises(ValueError):
-        ratchet.x3dh_accept(secrets, {"spk": "not-my-spk", "ek": "aa" * 32, "ik": "bb" * 32})
+        ratchet.x3dh_accept(secrets, {"spk": "not-my-spk", "ek": "aa" * 32, "ik": "bb" * 32}, b"\x00" * 32)
 
 
 def test_state_json_roundtrip():
