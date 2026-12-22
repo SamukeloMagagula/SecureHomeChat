@@ -554,6 +554,10 @@ async def _handle_fetch_prekeys(
     # succession gets SPK-only on the second hit. Stops one requester
     # draining the pool to force later peers down to SPK-only handshakes.
     now = time.time()
+    # Sweep stale entries first so this map cannot grow without bound.
+    for k in list(state.fetch_cooldown.keys()):
+        if now - state.fetch_cooldown[k] > FETCH_COOLDOWN_SECONDS:
+            del state.fetch_cooldown[k]
     cooldown_key = (client.device_id, target)
     last = state.fetch_cooldown.get(cooldown_key, 0.0)
     may_take_opk = (now - last) >= FETCH_COOLDOWN_SECONDS
