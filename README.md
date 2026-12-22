@@ -204,4 +204,13 @@ The three layers are:
 
 ## License
 
-MIT.
+[PolyForm Noncommercial 1.0.0](LICENSE.md).
+
+Free to use, read, share and modify for any **noncommercial** purpose
+— personal, home, hobby, education, research, charity, public-service.
+You may not use SecureHomeChat, or anything derived from it, for
+commercial purposes, and you may not modify it and sell it. The
+licence is perpetual; the source stays available.
+
+For a fuller plain-English summary see the PolyForm project's
+[license page](https://polyformproject.org/licenses/noncommercial/1.0.0/).
