@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from . import crypto
+from .audit import AuditLogger
 from .protocol import (
     Envelope,
     read_envelope,
@@ -82,12 +83,15 @@ class QueuedMessage:
 class HubState:
     """Everything the hub needs to route a message or close cleanly."""
 
-    def __init__(self) -> None:
+    def __init__(self, audit: Optional[AuditLogger] = None) -> None:
         self.clients: Dict[str, ConnectedClient] = {}
         self.pending_pairings: Dict[str, PendingPairing] = {}
         # Keyed by recipient device_id; holds relay envelopes waiting for
         # that device to reconnect.
         self.offline_queue: Dict[str, List[QueuedMessage]] = {}
+        # Audit sink. Always present — if the caller didn't supply one, we
+        # write to the default path; a test can hand in a throwaway dir.
+        self.audit: AuditLogger = audit if audit is not None else AuditLogger()
 
     def roster(self) -> List[Dict[str, str]]:
         return [
@@ -155,6 +159,7 @@ async def _handle_hello(
         writer.close()
         return None
     display_name = _sanitize_display_name(raw_name)
+    peer = writer.get_extra_info("peername")
 
     try:
         pubkey = bytes.fromhex(public_key_hex)
@@ -164,6 +169,7 @@ async def _handle_hello(
         # someone else would then fail to encrypt against.
         crypto.load_pubkey(pubkey)
     except ValueError:
+        state.audit.record("hello_fail", peer=peer, error="bad_pubkey")
         writer.close()
         return None
 
@@ -187,16 +193,19 @@ async def _handle_hello(
         resp = await asyncio.wait_for(read_envelope(reader), timeout=HANDSHAKE_TIMEOUT_SECONDS)
     except (asyncio.TimeoutError, Exception) as err:
         logger.info("handshake with %s aborted: %s", device_id, err)
+        state.audit.record("hello_fail", peer=peer, device_id=device_id, error=str(err))
         writer.close()
         return None
 
     if resp.type != "challenge_response":
+        state.audit.record("hello_fail", peer=peer, device_id=device_id, error="wrong_frame")
         writer.close()
         return None
 
     try:
         presented_mac = bytes.fromhex(str(resp.body.get("mac") or ""))
     except ValueError:
+        state.audit.record("hello_fail", peer=peer, device_id=device_id, error="bad_mac_encoding")
         writer.close()
         return None
 
@@ -206,6 +215,7 @@ async def _handle_hello(
     ).digest()
     if not hmac.compare_digest(expected, presented_mac):
         logger.warning("device %s failed challenge; dropping", device_id)
+        state.audit.record("hello_fail", peer=peer, device_id=device_id, error="bad_mac")
         writer.close()
         return None
 
@@ -244,14 +254,17 @@ async def _handle_hello(
 
     await _broadcast_roster(state)
     logger.info("device connected: %s (%s)", display_name, device_id)
+    state.audit.record("hello_ok", peer=peer, device_id=device_id)
     return client
 
 
 async def _handle_pair_request(
     state: HubState, client: ConnectedClient, body: Dict[str, object]
 ) -> None:
+    peer = client.writer.get_extra_info("peername")
     code = str(body.get("code") or "").strip().lower()
     if not code:
+        state.audit.record("pair_fail", peer=peer, device_id=client.device_id, error="empty")
         await _send_error(client, "pair code is required", "bad_pair_code")
         return
 
@@ -260,6 +273,7 @@ async def _handle_pair_request(
     existing = state.pending_pairings.get(code)
     if existing is None:
         if len(state.pending_pairings) >= MAX_PAIR_CODES:
+            state.audit.record("pair_fail", peer=peer, device_id=client.device_id, error="full")
             await _send_error(client, "too many pending pairings — try later", "pair_full")
             return
         state.pending_pairings[code] = PendingPairing(
@@ -306,6 +320,12 @@ async def _handle_pair_request(
         client.device_id,
         code,
     )
+    state.audit.record(
+        "pair_ok",
+        peer=peer,
+        device_id=client.device_id,
+        extra={"other": initiator.device_id},
+    )
 
 
 MAX_RELAY_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB per message; well above any text.
@@ -330,9 +350,11 @@ def _sweep_offline_queue(state: "HubState") -> None:
 async def _handle_relay(
     state: HubState, client: ConnectedClient, body: Dict[str, object]
 ) -> None:
+    peer = client.writer.get_extra_info("peername")
     to = str(body.get("to") or "")
     ciphertext_hex = str(body.get("ciphertext") or "")
     if not to or not ciphertext_hex:
+        state.audit.record("relay_bad", peer=peer, device_id=client.device_id, error="missing_fields")
         await _send_error(client, "relay needs to+ciphertext", "bad_relay")
         return
     # Device ids are 16 hex characters by construction. Refusing everything
@@ -359,6 +381,13 @@ async def _handle_relay(
             # cannot replay or reorder messages without detection.
             "sent_at": time.time(),
         },
+    )
+    state.audit.record(
+        "relay",
+        peer=peer,
+        device_id=client.device_id,
+        size=len(ciphertext_hex) // 2,
+        extra={"to": to},
     )
 
     recipient = state.clients.get(to)
@@ -392,11 +421,20 @@ async def _serve_one(
 ) -> None:
     peer = writer.get_extra_info("peername")
     logger.debug("new connection from %s", peer)
+    state.audit.record("connect", peer=peer)
+
+    # Drop early if this source IP is in a cooldown after flooding or
+    # repeatedly failing handshakes.
+    if peer is not None and state.audit.is_cooled_down(peer[0]):
+        state.audit.record("rate_limited", peer=peer)
+        writer.close()
+        return
 
     try:
         first = await read_envelope(reader)
     except Exception as err:
         logger.debug("handshake read from %s failed: %s", peer, err)
+        state.audit.record("hello_fail", peer=peer, error=f"read:{err.__class__.__name__}")
         writer.close()
         return
 
@@ -421,8 +459,12 @@ async def _serve_one(
                 await _send_error(client, f"unknown message type: {env.type}", "bad_type")
     except asyncio.IncompleteReadError:
         logger.info("device disconnected: %s", client.device_id)
+        state.audit.record("disconnect", peer=peer, device_id=client.device_id)
     except Exception as err:
         logger.warning("session with %s ended: %s", client.device_id, err)
+        state.audit.record(
+            "disconnect", peer=peer, device_id=client.device_id, error=str(err)
+        )
     finally:
         # Only forget this client if it is still the current one — a
         # reconnect may have displaced it already.
